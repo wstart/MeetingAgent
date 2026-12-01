@@ -351,3 +351,120 @@ private actor MockLLMEngine: LLMEngine {
     #expect(!segments.isEmpty)
     #expect(joined.contains("会议") || joined.contains("评审") || joined.contains("导出"))
 }
+
+// MARK: - 7. v0.2.0 Refactor Verification Tests (零麦克风、纯内存与磁盘测试)
+
+@Test func streamingWAVWriterStreamsToDiskWithConstantMemory() throws {
+    let tempURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("stream-writer-\(UUID().uuidString).wav")
+    defer { try? FileManager.default.removeItem(at: tempURL) }
+
+    let writer = try StreamingWAVWriter(url: tempURL)
+    let chunk1 = (0..<8000).map { i in 0.3 * sin(2 * Float.pi * 440 * Float(i) / 16_000) }
+    let chunk2 = (0..<8000).map { i in 0.1 * sin(2 * Float.pi * 880 * Float(i) / 16_000) }
+
+    writer.append(chunk1)
+    writer.append(chunk2)
+    writer.close()
+
+    let stats = writer.snapshotStats()
+    #expect(stats.totalFrames == 16_000)
+    #expect(stats.peakRMS > 0.15)
+
+    let loaded = try AudioFileLoader.load16kMonoSamples(from: tempURL)
+    #expect(abs(loaded.duration - 1.0) < 0.02)
+}
+
+@Test func markdownExporterSupportsNotesBookmarksStarsOverrideAndBatchExport() throws {
+    let fixedDate = Date(timeIntervalSince1970: 1_764_568_800)
+    let m1 = MeetingRecord(
+        title: "产品周会",
+        createdAt: fixedDate,
+        duration: 600,
+        segments: [
+            TranscriptSegment(
+                startTime: 15,
+                endTime: 22,
+                speakerID: "ME",
+                text: "这句结论非常重要。",
+                source: .microphone,
+                isStarred: true
+            )
+        ],
+        userNotes: "老板强调周五前必须发版。",
+        bookmarks: [MeetingBookmark(timestamp: 15, label: "关键发版节点")],
+        minutes: MeetingMinutes(suggestedTitle: "V2 发版周会", oneLineSummary: "周五发版")
+    )
+    var m2 = MeetingRecord(
+        title: "产品周会", // 同时间同标题，验证批量导出防重名覆盖
+        createdAt: fixedDate,
+        duration: 300
+    )
+    m2.customMarkdownOverride = "# 手动微调版纪要\n\n已人工确认。"
+
+    let exporter = MarkdownExporter()
+    let rendered = exporter.render(record: m1)
+    #expect(rendered.contains("## 会中随手记与重点打点"))
+    #expect(rendered.contains("老板强调周五前必须发版"))
+    #expect(rendered.contains("关键发版节点"))
+    #expect(rendered.contains("⭐"))
+
+    let batchDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("batch-md-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: batchDir) }
+
+    let exportedURLs = try exporter.exportAll(records: [m1, m2], toDirectory: batchDir)
+    #expect(exportedURLs.count == 2)
+    #expect(Set(exportedURLs.map(\.lastPathComponent)).count == 2)
+
+    let secondContent = try String(contentsOf: exportedURLs[1], encoding: .utf8)
+    #expect(secondContent.contains("# 手动微调版纪要"))
+}
+
+@Test func storeIndexesUserNotesAndSuggestedTitleParsedByOrchestrator() async throws {
+    let dbURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("store-v2-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: dbURL) }
+
+    let store = try MeetingStore(databaseURL: dbURL)
+    let record = MeetingRecord(
+        title: "会议记录 12-01 23:00",
+        segments: [
+            TranscriptSegment(startTime: 1, endTime: 6, speakerID: "ME", text: "讨论 100%_纯离线架构演进。", source: .microphone)
+        ],
+        userNotes: "特别备忘：使用 StreamingWAVWriter 防丢录音",
+        bookmarks: [MeetingBookmark(timestamp: 3, label: "流式写盘决策")]
+    )
+    try await store.save(record)
+
+    let noteHits = try await store.search(query: "StreamingWAVWriter")
+    #expect(noteHits.contains { $0.id == record.id })
+
+    let specialCharHits = try await store.search(query: "100%_纯离线")
+    #expect(specialCharHits.contains { $0.id == record.id })
+
+    let mockLLM = MockLLMEngine { req in
+        // 确认随手记与打点被注入了 Prompt
+        #expect(req.userPrompt.contains("StreamingWAVWriter"))
+        #expect(req.userPrompt.contains("流式写盘决策"))
+        return """
+        {
+          "suggestedTitle": "纯离线流式录音架构评审",
+          "oneLineSummary": "确定采用 StreamingWAVWriter 边录边写盘。",
+          "tags": ["meeting"],
+          "decisions": [],
+          "actionItems": [],
+          "topics": []
+        }
+        """
+    }
+
+    let orchestrator = MeetingAgentOrchestrator(store: store)
+    let (minutes, _) = try await orchestrator.generateMinutes(
+        for: record,
+        template: .standard,
+        engine: mockLLM
+    )
+    #expect(minutes.suggestedTitle == "纯离线流式录音架构评审")
+    #expect(record.hasDefaultPlaceholderTitle == true)
+}

@@ -66,7 +66,10 @@ public actor MeetingStore {
         }
         self.db = handle
 
-        try Self.bootstrapSchema(db: handle)
+        let didMigrateColumns = try Self.bootstrapSchema(db: handle)
+        if didMigrateColumns {
+            Self.backfillIndexedColumns(db: handle, decoder: dec)
+        }
     }
 
     deinit {
@@ -75,7 +78,8 @@ public actor MeetingStore {
         }
     }
 
-    private static func bootstrapSchema(db: OpaquePointer?) throws {
+    @discardableResult
+    private static func bootstrapSchema(db: OpaquePointer?) throws -> Bool {
         let sql = """
         PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS meetings (
@@ -83,7 +87,10 @@ public actor MeetingStore {
             title TEXT NOT NULL,
             created_at REAL NOT NULL,
             duration REAL NOT NULL,
-            payload_json TEXT NOT NULL
+            payload_json TEXT NOT NULL,
+            summary_text TEXT NOT NULL DEFAULT '',
+            transcript_text TEXT NOT NULL DEFAULT '',
+            user_notes TEXT NOT NULL DEFAULT ''
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
             meeting_id UNINDEXED,
@@ -99,6 +106,102 @@ public actor MeetingStore {
             sqlite3_free(errMsg)
             throw MeetingStoreError.executeFailed(message)
         }
+
+        // 检查已有数据库的 meetings 表列信息，安全幂等补齐新增索引列
+        let existingColumns = Self.tableColumnNames(db: db, table: "meetings")
+        let requiredMigrations: [(column: String, ddl: String)] = [
+            ("summary_text", "ALTER TABLE meetings ADD COLUMN summary_text TEXT NOT NULL DEFAULT '';"),
+            ("transcript_text", "ALTER TABLE meetings ADD COLUMN transcript_text TEXT NOT NULL DEFAULT '';"),
+            ("user_notes", "ALTER TABLE meetings ADD COLUMN user_notes TEXT NOT NULL DEFAULT '';")
+        ]
+
+        var addedAnyColumn = false
+        for migration in requiredMigrations where !existingColumns.contains(migration.column) {
+            var alterErr: UnsafeMutablePointer<CChar>?
+            let rc = sqlite3_exec(db, migration.ddl, nil, nil, &alterErr)
+            if rc != SQLITE_OK {
+                let message = alterErr.map { String(cString: $0) } ?? ""
+                sqlite3_free(alterErr)
+                // 幂等容错：若并发或重复迁移报 duplicate column name 则安全忽略
+                if !message.lowercased().contains("duplicate column") {
+                    throw MeetingStoreError.executeFailed(message)
+                }
+            } else {
+                addedAnyColumn = true
+            }
+        }
+        return addedAnyColumn
+    }
+
+    private static func tableColumnNames(db: OpaquePointer?, table: String) -> Set<String> {
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else {
+            return []
+        }
+        var names = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cName = sqlite3_column_text(stmt, 1) {
+                names.insert(String(cString: cName))
+            }
+        }
+        return names
+    }
+
+    private static func backfillIndexedColumns(db: OpaquePointer?, decoder: JSONDecoder) {
+        guard let db else { return }
+        var selectStmt: OpaquePointer?
+        defer { sqlite3_finalize(selectStmt) }
+        guard sqlite3_prepare_v2(db, "SELECT id, payload_json FROM meetings;", -1, &selectStmt, nil) == SQLITE_OK else {
+            return
+        }
+
+        var rows: [(id: String, json: String)] = []
+        while sqlite3_step(selectStmt) == SQLITE_ROW {
+            guard let cID = sqlite3_column_text(selectStmt, 0),
+                  let cJSON = sqlite3_column_text(selectStmt, 1) else {
+                continue
+            }
+            rows.append((String(cString: cID), String(cString: cJSON)))
+        }
+        guard !rows.isEmpty else { return }
+
+        let updateSQL = """
+        UPDATE meetings
+        SET summary_text = ?, transcript_text = ?, user_notes = ?
+        WHERE id = ?;
+        """
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for row in rows {
+            guard let data = row.json.data(using: .utf8),
+                  let record = try? decoder.decode(MeetingRecord.self, from: data) else {
+                continue
+            }
+            var updStmt: OpaquePointer?
+            defer { sqlite3_finalize(updStmt) }
+            if sqlite3_prepare_v2(db, updateSQL, -1, &updStmt, nil) == SQLITE_OK {
+                let summaryText = Self.summaryColumnText(for: record)
+                let transcriptText = record.plainTranscriptText
+                sqlite3_bind_text(updStmt, 1, summaryText, -1, transient)
+                sqlite3_bind_text(updStmt, 2, transcriptText, -1, transient)
+                sqlite3_bind_text(updStmt, 3, record.userNotes, -1, transient)
+                sqlite3_bind_text(updStmt, 4, row.id, -1, transient)
+                sqlite3_step(updStmt)
+            }
+        }
+    }
+
+    private static func summaryColumnText(for record: MeetingRecord) -> String {
+        let parts: [String] = [
+            record.minutes?.oneLineSummary ?? "",
+            (record.minutes?.decisions.map(\.summary) ?? []).joined(separator: " "),
+            (record.minutes?.actionItems.map { "\($0.owner) \($0.title)" } ?? []).joined(separator: " ")
+        ]
+        return parts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 
     public func save(_ record: MeetingRecord) throws {
@@ -108,14 +211,24 @@ public actor MeetingStore {
             throw MeetingStoreError.encodingFailed(record.id.uuidString)
         }
 
+        let summaryText = Self.summaryColumnText(for: record)
+        let transcriptText = record.plainTranscriptText
+        let userNotes = record.userNotes
+
         let upsertSQL = """
-        INSERT INTO meetings (id, title, created_at, duration, payload_json)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO meetings (
+            id, title, created_at, duration, payload_json,
+            summary_text, transcript_text, user_notes
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             created_at = excluded.created_at,
             duration = excluded.duration,
-            payload_json = excluded.payload_json;
+            payload_json = excluded.payload_json,
+            summary_text = excluded.summary_text,
+            transcript_text = excluded.transcript_text,
+            user_notes = excluded.user_notes;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -129,6 +242,9 @@ public actor MeetingStore {
         sqlite3_bind_double(stmt, 3, record.createdAt.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 4, record.duration)
         sqlite3_bind_text(stmt, 5, jsonString, -1, transient)
+        sqlite3_bind_text(stmt, 6, summaryText, -1, transient)
+        sqlite3_bind_text(stmt, 7, transcriptText, -1, transient)
+        sqlite3_bind_text(stmt, 8, userNotes, -1, transient)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw MeetingStoreError.executeFailed(lastErrorMessage())
@@ -258,27 +374,67 @@ public actor MeetingStore {
     }
 
     private func searchSubstringFallback(query: String, limit: Int) throws -> [MeetingSearchHit] {
-        let all = try fetchAll()
-        let lowerQuery = query.lowercased()
-        var hits: [MeetingSearchHit] = []
+        guard let db else { throw MeetingStoreError.openDatabaseFailed("数据库已关闭") }
 
-        for record in all {
-            let summary = record.minutes?.oneLineSummary ?? ""
-            let transcript = record.plainTranscriptText
-            let haystack = "\(record.title)\n\(summary)\n\(transcript)"
-            if let range = haystack.lowercased().range(of: lowerQuery) {
-                let startOffset = haystack.distance(from: haystack.startIndex, to: range.lowerBound)
-                let sliceStart = haystack.index(haystack.startIndex, offsetBy: max(0, startOffset - 40))
-                let sliceEnd = haystack.index(haystack.startIndex, offsetBy: min(haystack.count, startOffset + 120))
-                let snippet = String(haystack[sliceStart..<sliceEnd]).replacingOccurrences(of: "\n", with: " ")
-                hits.append(MeetingSearchHit(
-                    id: record.id,
-                    title: record.title,
-                    createdAt: record.createdAt,
-                    snippet: snippet
-                ))
-                if hits.count >= limit { break }
+        let escaped = query
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        let likePattern = "%\(escaped)%"
+
+        let sql = """
+        SELECT payload_json FROM meetings
+        WHERE title LIKE ? ESCAPE '\\'
+           OR summary_text LIKE ? ESCAPE '\\'
+           OR transcript_text LIKE ? ESCAPE '\\'
+           OR user_notes LIKE ? ESCAPE '\\'
+        ORDER BY created_at DESC
+        LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw MeetingStoreError.prepareFailed(lastErrorMessage())
+        }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, likePattern, -1, transient)
+        sqlite3_bind_text(stmt, 2, likePattern, -1, transient)
+        sqlite3_bind_text(stmt, 3, likePattern, -1, transient)
+        sqlite3_bind_text(stmt, 4, likePattern, -1, transient)
+        sqlite3_bind_int(stmt, 5, Int32(max(1, limit)))
+
+        var hits: [MeetingSearchHit] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let cStr = sqlite3_column_text(stmt, 0) else { continue }
+            let json = String(cString: cStr)
+            guard let data = json.data(using: .utf8),
+                  let record = try? decoder.decode(MeetingRecord.self, from: data) else {
+                continue
             }
+
+            let summary = Self.summaryColumnText(for: record)
+            let transcript = record.plainTranscriptText
+            let notes = record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            let haystack = [record.title, summary, notes, transcript]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+
+            let snippet: String
+            if let range = haystack.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) {
+                let sliceStart = haystack.index(range.lowerBound, offsetBy: -40, limitedBy: haystack.startIndex) ?? haystack.startIndex
+                let sliceEnd = haystack.index(range.upperBound, offsetBy: 100, limitedBy: haystack.endIndex) ?? haystack.endIndex
+                snippet = String(haystack[sliceStart..<sliceEnd]).replacingOccurrences(of: "\n", with: " ")
+            } else {
+                snippet = String(haystack.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+            }
+
+            hits.append(MeetingSearchHit(
+                id: record.id,
+                title: record.title,
+                createdAt: record.createdAt,
+                snippet: snippet
+            ))
         }
         return hits
     }
@@ -295,10 +451,9 @@ public actor MeetingStore {
         }
 
         let summaryParts: [String] = [
-            record.minutes?.oneLineSummary ?? "",
-            (record.minutes?.decisions.map(\.summary) ?? []).joined(separator: " "),
-            (record.minutes?.actionItems.map { "\($0.owner) \($0.title)" } ?? []).joined(separator: " ")
-        ]
+            Self.summaryColumnText(for: record),
+            record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].filter { !$0.isEmpty }
         let summaryText = summaryParts.joined(separator: "\n")
 
         var insStmt: OpaquePointer?

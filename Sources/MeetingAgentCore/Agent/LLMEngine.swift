@@ -54,6 +54,7 @@ public enum MeetingPromptBuilder {
         3. \(styleHint)
         4. 只输出合法的 JSON 对象，不要包含额外解释文字，字段结构如下：
         {
+          "suggestedTitle": "精炼准确的会议主题标题（6到18个字，不要带日期前缀）",
           "oneLineSummary": "一句话核心结论",
           "tags": ["meeting", "关键词标签"],
           "decisions": [
@@ -72,12 +73,30 @@ public enum MeetingPromptBuilder {
     public static func minutesUserPrompt(
         title: String,
         transcript: String,
-        relatedContext: String? = nil
+        relatedContext: String? = nil,
+        userNotes: String = "",
+        bookmarks: [MeetingBookmark] = []
     ) -> String {
         var prompt = "会议主题：\(title)\n"
         if let relatedContext, !relatedContext.isEmpty {
             prompt += "\n【相关历史会议背景参考】\n\(relatedContext)\n"
         }
+
+        let trimmedNotes = userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNotes.isEmpty || !bookmarks.isEmpty {
+            prompt += "\n【用户会中随手记与重点打点（请优先采纳进结论、决策与行动项）】\n"
+            if !bookmarks.isEmpty {
+                let sortedBookmarks = bookmarks.sorted { $0.timestamp < $1.timestamp }
+                let bookmarkLines = sortedBookmarks
+                    .map { "- [\($0.formattedTimestamp)] \($0.label)" }
+                    .joined(separator: "\n")
+                prompt += "重点打点：\n\(bookmarkLines)\n"
+            }
+            if !trimmedNotes.isEmpty {
+                prompt += "用户随手记：\n\(trimmedNotes)\n"
+            }
+        }
+
         prompt += "\n【会议逐字稿】\n\(transcript)\n\n请输出严格合法的 JSON："
         return prompt
     }
@@ -152,6 +171,7 @@ public enum MeetingPromptBuilder {
             let openQuestions: [String]?
         }
         struct RawMinutes: Decodable {
+            let suggestedTitle: String?
             let oneLineSummary: String?
             let tags: [String]?
             let decisions: [RawDecision]?
@@ -161,7 +181,16 @@ public enum MeetingPromptBuilder {
 
         if let data = candidateJSON.data(using: .utf8),
            let parsed = try? JSONDecoder().decode(RawMinutes.self, from: data) {
+            let normalizedTitle: String? = {
+                guard let rawTitle = parsed.suggestedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawTitle.isEmpty else {
+                    return nil
+                }
+                return rawTitle
+            }()
+
             return MeetingMinutes(
+                suggestedTitle: normalizedTitle,
                 oneLineSummary: parsed.oneLineSummary ?? "",
                 decisions: (parsed.decisions ?? []).map {
                     DecisionItem(summary: $0.summary, rationale: $0.rationale)

@@ -265,6 +265,49 @@ public actor FluidAudioEngine: TranscriptionEngine {
         return TranscriptPostProcessor.mergeSortedSegments(finalSegments)
     }
 
+    /// 会中准实时短音频块轻量转写（仅当本地 SenseVoice FP16 模型已就绪时零联网加载，避免录音期间阻塞下载）
+    public func transcribeLiveSamples(
+        _ samples: [Float],
+        startTime: TimeInterval,
+        endTime: TimeInterval,
+        source: AudioTrackSource,
+        speakerID: String
+    ) async throws -> TranscriptSegment? {
+        guard samples.count >= 4800, AudioFileLoader.computeRMS(samples) >= 0.004 else {
+            return nil
+        }
+
+        if senseVoice == nil {
+            let localDir = Self.resolveDirectory(
+                custom: customSenseVoicePath,
+                fallback: Self.defaultSenseVoiceDirectory()
+            )
+            guard SenseVoiceModels.modelsExist(at: localDir, precision: .fp16) else {
+                return nil
+            }
+            let loaded = try SenseVoiceModels.load(from: localDir, precision: .fp16)
+            senseVoice = SenseVoiceManager(models: loaded)
+        }
+
+        guard let manager = senseVoice else {
+            return nil
+        }
+
+        let result = try await manager.transcribeDetailed(audio: samples)
+        let cleaned = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return nil
+        }
+
+        return TranscriptSegment(
+            startTime: startTime,
+            endTime: endTime,
+            speakerID: speakerID,
+            text: cleaned,
+            source: source
+        )
+    }
+
     public func unload() {
         senseVoice = nil
         diarizerBox = nil

@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
@@ -81,7 +82,9 @@ public actor MLXLLMEngine: LLMEngine {
         request: LLMGenerationRequest,
         onToken: (@Sendable (String) -> Void)?
     ) async throws -> String {
+        try Task.checkCancellation()
         let container = try await ensureLoaded()
+        try Task.checkCancellation()
 
         let params = GenerateParameters(
             maxTokens: request.maxTokens,
@@ -95,6 +98,7 @@ public actor MLXLLMEngine: LLMEngine {
 
         var output = ""
         for try await chunk in session.streamResponse(to: request.userPrompt) {
+            try Task.checkCancellation()
             output += chunk
             onToken?(chunk)
         }
@@ -103,6 +107,11 @@ public actor MLXLLMEngine: LLMEngine {
 
     public func unload() {
         cachedContainer = nil
+        MLX.GPU.clearCache()
+    }
+
+    public func clearGPUMemoryCache() {
+        MLX.GPU.clearCache()
     }
 
     private func ensureLoaded() async throws -> ModelContainer {

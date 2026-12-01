@@ -143,6 +143,8 @@ public struct ModelScopeDownloader: Downloader, Sendable {
         useLatest: Bool,
         progressHandler: @Sendable @escaping (Progress) -> Void
     ) async throws -> URL {
+        try Task.checkCancellation()
+
         let effectiveRevision = (revision == nil || revision == "main") ? self.revision : revision!
         let ref = try ModelScopeRepoReference.parse(
             id,
@@ -163,6 +165,8 @@ public struct ModelScopeDownloader: Downloader, Sendable {
         }
 
         let (resolvedRef, remoteFiles) = try await fetchRemoteFilesWithFallback(for: ref)
+        try Task.checkCancellation()
+
         let matchedFiles = remoteFiles.filter { entry in
             entry.type == "blob" && Self.matches(path: entry.path, patterns: patterns)
         }
@@ -175,6 +179,8 @@ public struct ModelScopeDownloader: Downloader, Sendable {
         var completedBytes: Int64 = 0
 
         for file in matchedFiles {
+            try Task.checkCancellation()
+
             let localFileURL = targetDir.appendingPathComponent(file.path)
             let parentDir = localFileURL.deletingLastPathComponent()
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -228,6 +234,9 @@ public struct ModelScopeDownloader: Downloader, Sendable {
             let files = try await fetchRemoteFiles(for: ref)
             return (ref, files)
         } catch let firstError {
+            if firstError is CancellationError || (firstError as? URLError)?.code == .cancelled || Task.isCancelled {
+                throw CancellationError()
+            }
             // 某些 ModelScope 仓库默认分支为 main 而非 master，自动回退尝试一次
             let alternateRevision = (ref.revision == "master") ? "main" : "master"
             let altRef = ModelScopeRepoReference(
@@ -305,58 +314,28 @@ public struct ModelScopeDownloader: Downloader, Sendable {
         overallProgress: Progress,
         progressHandler: @Sendable @escaping (Progress) -> Void
     ) async throws {
+        try Task.checkCancellation()
+
         var request = URLRequest(url: url)
         request.timeoutInterval = 300
         request.setValue("MeetingAgent/0.1 (macOS)", forHTTPHeaderField: "User-Agent")
 
-        let (asyncBytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw ModelScopeDownloadError.fileDownloadFailed(expectedPath, status)
-        }
+        let delegate = SingleFileDownloadDelegate(
+            destination: destination,
+            expectedPath: expectedPath,
+            baseCompletedBytes: baseCompletedBytes,
+            totalBytes: totalBytes,
+            overallProgress: overallProgress,
+            progressHandler: progressHandler
+        )
 
-        let tempURL = destination.appendingPathExtension("part")
-        let fm = FileManager.default
-        if fm.fileExists(atPath: tempURL.path) {
-            try? fm.removeItem(at: tempURL)
-        }
-        fm.createFile(atPath: tempURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: tempURL)
-
-        var chunkBuffer = Data()
-        chunkBuffer.reserveCapacity(512 * 1024)
-        var writtenForFile: Int64 = 0
-        var lastReportedBytes: Int64 = 0
-
-        do {
-            for try await byte in asyncBytes {
-                chunkBuffer.append(byte)
-                if chunkBuffer.count >= 512 * 1024 {
-                    try handle.write(contentsOf: chunkBuffer)
-                    writtenForFile += Int64(chunkBuffer.count)
-                    chunkBuffer.removeAll(keepingCapacity: true)
-                    if writtenForFile - lastReportedBytes >= 2 * 1024 * 1024 {
-                        lastReportedBytes = writtenForFile
-                        overallProgress.completedUnitCount = min(totalBytes, baseCompletedBytes + writtenForFile)
-                        progressHandler(overallProgress)
-                    }
-                }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                delegate.start(with: request, continuation: continuation)
             }
-            if !chunkBuffer.isEmpty {
-                try handle.write(contentsOf: chunkBuffer)
-                writtenForFile += Int64(chunkBuffer.count)
-            }
-            try handle.close()
-        } catch {
-            try? handle.close()
-            try? fm.removeItem(at: tempURL)
-            throw error
+        } onCancel: {
+            delegate.cancel()
         }
-
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-        try fm.moveItem(at: tempURL, to: destination)
     }
 
     public static func hasCompleteLocalModel(at directory: URL) -> Bool {
@@ -388,5 +367,220 @@ public struct ModelScopeDownloader: Downloader, Sendable {
             .replacingOccurrences(of: "\\?", with: ".")
         let regexPattern = "^\(escaped)$"
         return text.range(of: regexPattern, options: .regularExpression) != nil
+    }
+}
+
+// MARK: - Zero-Copy URLSessionDownloadDelegate
+
+private final class SingleFileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let destination: URL
+    private let partURL: URL
+    private let expectedPath: String
+    private let baseCompletedBytes: Int64
+    private let totalBytes: Int64
+    private let overallProgress: Progress
+    private let progressHandler: @Sendable (Progress) -> Void
+
+    private static let progressThrottleBytes: Int64 = 1 * 1024 * 1024 // 1 MB
+
+    private var session: URLSession?
+    private var downloadTask: URLSessionDownloadTask?
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var lastReportedBytes: Int64 = 0
+    private var terminalError: Error?
+    private var fileMoved = false
+    private var isCancelled = false
+
+    init(
+        destination: URL,
+        expectedPath: String,
+        baseCompletedBytes: Int64,
+        totalBytes: Int64,
+        overallProgress: Progress,
+        progressHandler: @Sendable @escaping (Progress) -> Void
+    ) {
+        self.destination = destination
+        self.partURL = destination.appendingPathExtension("part")
+        self.expectedPath = expectedPath
+        self.baseCompletedBytes = baseCompletedBytes
+        self.totalBytes = totalBytes
+        self.overallProgress = overallProgress
+        self.progressHandler = progressHandler
+        super.init()
+    }
+
+    func start(with request: URLRequest, continuation: CheckedContinuation<Void, Error>) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: partURL.path) {
+            try? fm.removeItem(at: partURL)
+        }
+
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            try? fm.removeItem(at: partURL)
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 300
+        config.timeoutIntervalForResource = 7200
+
+        let newSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        let task = newSession.downloadTask(with: request)
+        self.session = newSession
+        self.downloadTask = task
+        self.continuation = continuation
+        lock.unlock()
+
+        task.resume()
+    }
+
+    func cancel() {
+        let taskToCancel: URLSessionDownloadTask?
+        let sessionToInvalidate: URLSession?
+        let contToResume: CheckedContinuation<Void, Error>?
+
+        lock.lock()
+        isCancelled = true
+        taskToCancel = downloadTask
+        sessionToInvalidate = session
+        contToResume = continuation
+        downloadTask = nil
+        session = nil
+        continuation = nil
+        lock.unlock()
+
+        taskToCancel?.cancel()
+        sessionToInvalidate?.invalidateAndCancel()
+        try? FileManager.default.removeItem(at: partURL)
+        contToResume?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        var shouldReport = false
+        lock.lock()
+        if !isCancelled, totalBytesWritten - lastReportedBytes >= Self.progressThrottleBytes {
+            lastReportedBytes = totalBytesWritten
+            shouldReport = true
+        }
+        lock.unlock()
+
+        if shouldReport {
+            overallProgress.completedUnitCount = min(totalBytes, baseCompletedBytes + totalBytesWritten)
+            progressHandler(overallProgress)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        lock.lock()
+        let cancelled = isCancelled
+        lock.unlock()
+
+        if cancelled {
+            try? FileManager.default.removeItem(at: partURL)
+            return
+        }
+
+        guard let http = downloadTask.response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? -1
+            lock.lock()
+            terminalError = ModelScopeDownloadError.fileDownloadFailed(expectedPath, status)
+            lock.unlock()
+            return
+        }
+
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: partURL.path) {
+                try? fm.removeItem(at: partURL)
+            }
+            // 在回调返回前立即将系统临时文件移至 .part，再原子替换至目标路径
+            try fm.moveItem(at: location, to: partURL)
+
+            lock.lock()
+            let cancelledAfterMove = isCancelled
+            lock.unlock()
+            if cancelledAfterMove {
+                try? fm.removeItem(at: partURL)
+                return
+            }
+
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: partURL)
+            } else {
+                try fm.moveItem(at: partURL, to: destination)
+            }
+
+            lock.lock()
+            fileMoved = true
+            lock.unlock()
+        } catch {
+            try? fm.removeItem(at: partURL)
+            lock.lock()
+            terminalError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        session.finishTasksAndInvalidate()
+
+        let cont: CheckedContinuation<Void, Error>?
+        let cancelled: Bool
+        let recordedError: Error?
+        let moved: Bool
+
+        lock.lock()
+        cont = continuation
+        continuation = nil
+        downloadTask = nil
+        self.session = nil
+        cancelled = isCancelled
+        recordedError = terminalError
+        moved = fileMoved
+        lock.unlock()
+
+        guard let cont else { return }
+
+        if cancelled {
+            try? FileManager.default.removeItem(at: partURL)
+            cont.resume(throwing: CancellationError())
+        } else if let recordedError {
+            try? FileManager.default.removeItem(at: partURL)
+            cont.resume(throwing: recordedError)
+        } else if let error {
+            try? FileManager.default.removeItem(at: partURL)
+            if (error as? URLError)?.code == .cancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                cont.resume(throwing: error)
+            }
+        } else if moved {
+            cont.resume()
+        } else {
+            try? FileManager.default.removeItem(at: partURL)
+            let status = (task.response as? HTTPURLResponse)?.statusCode ?? -1
+            cont.resume(throwing: ModelScopeDownloadError.fileDownloadFailed(expectedPath, status))
+        }
     }
 }

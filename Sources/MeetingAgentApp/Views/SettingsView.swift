@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @EnvironmentObject private var downloads: ModelDownloadStore
 
     var body: some View {
         Form {
@@ -36,20 +37,20 @@ struct SettingsView: View {
                     .onSubmit { viewModel.saveSettings() }
 
                 if viewModel.settings.transcriptionBackend == .fluidAudio {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 12) {
                             Label(
-                                viewModel.fluidAudioStatus.senseVoiceReady ? "SenseVoice 转写模型：已就绪" : "SenseVoice 转写模型：未下载",
-                                systemImage: viewModel.fluidAudioStatus.senseVoiceReady ? "checkmark.circle.fill" : "exclamationmark.circle"
+                                downloads.fluidAudioStatus.senseVoiceReady ? "SenseVoice 转写模型：已就绪" : "SenseVoice 转写模型：未下载",
+                                systemImage: downloads.fluidAudioStatus.senseVoiceReady ? "checkmark.circle.fill" : "exclamationmark.circle"
                             )
-                            .foregroundStyle(viewModel.fluidAudioStatus.senseVoiceReady ? .green : .orange)
+                            .foregroundStyle(downloads.fluidAudioStatus.senseVoiceReady ? .green : .orange)
                             .font(.caption)
 
                             Label(
-                                viewModel.fluidAudioStatus.diarizerReady ? "说话人分离：已就绪" : "说话人分离：未下载",
-                                systemImage: viewModel.fluidAudioStatus.diarizerReady ? "checkmark.circle.fill" : "exclamationmark.circle"
+                                downloads.fluidAudioStatus.diarizerReady ? "说话人分离：已就绪" : "说话人分离：未下载",
+                                systemImage: downloads.fluidAudioStatus.diarizerReady ? "checkmark.circle.fill" : "exclamationmark.circle"
                             )
-                            .foregroundStyle(viewModel.fluidAudioStatus.diarizerReady ? .green : .secondary)
+                            .foregroundStyle(downloads.fluidAudioStatus.diarizerReady ? .green : .secondary)
                             .font(.caption)
                         }
 
@@ -58,12 +59,19 @@ struct SettingsView: View {
                                 viewModel.downloadFluidAudioModelsViaHFD()
                             } label: {
                                 Label(
-                                    viewModel.isDownloadingASRModel ? "hfd 高速下载中..." : "一键高速下载语音模型 (hfd)",
+                                    downloads.isDownloadingASR ? "hfd 高速下载中..." : "一键高速下载语音模型 (hfd)",
                                     systemImage: "arrow.down.circle.fill"
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isDownloadingASRModel)
+                            .disabled(downloads.isDownloadingASR)
+
+                            if downloads.isDownloadingASR {
+                                Button("取消下载") {
+                                    downloads.cancelASRDownload()
+                                }
+                                .buttonStyle(.bordered)
+                            }
 
                             Button("指定本地目录...") {
                                 viewModel.chooseCustomSenseVoiceDirectory()
@@ -74,10 +82,10 @@ struct SettingsView: View {
                             }
                         }
 
-                        if !viewModel.asrDownloadStatus.isEmpty {
-                            Text(viewModel.asrDownloadStatus)
+                        if !downloads.asrDownloadStatus.isEmpty {
+                            Text(downloads.asrDownloadStatus)
                                 .font(.caption)
-                                .foregroundStyle(viewModel.asrDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
+                                .foregroundStyle(downloads.asrDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
                                 .textSelection(.enabled)
                         }
                     }
@@ -107,7 +115,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
                         TextField("当前离线模型路径（本地文件夹）", text: $viewModel.settings.mlxModelIDOrPath)
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { viewModel.saveSettings() }
@@ -117,6 +125,12 @@ struct SettingsView: View {
                         Button("刷新") {
                             viewModel.refreshLocalMLXModels()
                         }
+                        Button {
+                            viewModel.unloadMLXModelMemory()
+                        } label: {
+                            Label("释放本地大模型显存/内存", systemImage: "memorychip")
+                        }
+                        .help("立即卸载常驻内存中的 MLX 大模型权重，释放统一内存")
                     }
 
                     Divider()
@@ -128,7 +142,7 @@ struct SettingsView: View {
 
                         TextField(
                             "粘贴 ModelScope 链接，如 https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit",
-                            text: $viewModel.modelScopeDownloadURL
+                            text: $downloads.modelScopeDownloadURL
                         )
                         .textFieldStyle(.roundedBorder)
 
@@ -138,39 +152,45 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                             ForEach(AppSettings.recommendedModelScopeURLs, id: \.url) { preset in
                                 Button(preset.label.components(separatedBy: " ").first ?? preset.label) {
-                                    viewModel.modelScopeDownloadURL = preset.url
+                                    downloads.modelScopeDownloadURL = preset.url
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .help(preset.label)
                             }
                             Spacer()
+                            if downloads.isDownloadingLLM {
+                                Button("取消下载") {
+                                    downloads.cancelModelScopeDownload()
+                                }
+                                .buttonStyle(.bordered)
+                            }
                             Button {
                                 viewModel.downloadCurrentModelFromModelScope()
                             } label: {
                                 Label(
-                                    viewModel.isDownloadingModel ? "下载中..." : "开始从 ModelScope 下载",
+                                    downloads.isDownloadingLLM ? "下载中..." : "开始从 ModelScope 下载",
                                     systemImage: "arrow.down.circle.fill"
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isDownloadingModel)
+                            .disabled(downloads.isDownloadingLLM)
                         }
 
-                        if viewModel.isDownloadingModel || !viewModel.modelDownloadStatus.isEmpty {
+                        if downloads.isDownloadingLLM || !downloads.llmDownloadStatus.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                if viewModel.isDownloadingModel {
-                                    ProgressView(value: viewModel.modelDownloadProgress)
+                                if downloads.isDownloadingLLM {
+                                    ProgressView(value: downloads.llmDownloadProgress)
                                 }
-                                Text(viewModel.modelDownloadStatus)
+                                Text(downloads.llmDownloadStatus)
                                     .font(.caption)
-                                    .foregroundStyle(viewModel.modelDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
+                                    .foregroundStyle(downloads.llmDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
                                     .textSelection(.enabled)
                             }
                         }
                     }
                 } else {
-                    Text("使用 macOS 26 原生内置端侧模型，零额外下载；长会议自动采用 Map-Reduce 分块处理。")
+                    Text("使用 macOS 原生内置端侧模型，零额外下载；长会议自动采用 Map-Reduce 分块处理。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -40,13 +40,38 @@ public struct MarkdownExportResult: Sendable, Equatable {
 
 /// 纯原生 Markdown 纪要渲染与文件导出器（兼容 Obsidian / Notion / 任意 Markdown 编辑器）
 public struct MarkdownExporter: Sendable {
+    private enum SharedFormatters {
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static let filenameFormatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd_HHmm"
+            return formatter
+        }()
+        nonisolated(unsafe) private static let frontmatterFormatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            return formatter
+        }()
+
+        static func formatFilenamePrefix(_ date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return filenameFormatter.string(from: date)
+        }
+
+        static func formatFrontmatterDate(_ date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return frontmatterFormatter.string(from: date)
+        }
+    }
+
     public init() {}
 
     public func suggestedFilename(for record: MeetingRecord) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HHmm"
-        let prefix = formatter.string(from: record.createdAt)
+        let prefix = SharedFormatters.formatFilenamePrefix(record.createdAt)
         let sanitizedTitle = Self.sanitizeFilenameComponent(record.title)
         return "\(prefix)_\(sanitizedTitle).md"
     }
@@ -56,10 +81,6 @@ public struct MarkdownExporter: Sendable {
         options: MarkdownExportOptions = MarkdownExportOptions(),
         relativeAudioPath: String? = nil
     ) -> String {
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm"
-
         let durationText = Self.formatDuration(record.duration)
         let participants = record.resolvedParticipants.isEmpty ? ["我"] : record.resolvedParticipants
         let tags = Self.mergedTags(for: record, template: options.template)
@@ -68,7 +89,7 @@ public struct MarkdownExporter: Sendable {
         // 1. YAML Frontmatter
         lines.append("---")
         lines.append("title: \"\(Self.escapeYAML(record.title))\"")
-        lines.append("date: \(dateFormatter.string(from: record.createdAt))")
+        lines.append("date: \(SharedFormatters.formatFrontmatterDate(record.createdAt))")
         lines.append("duration: \"\(durationText)\"")
         lines.append("template: \"\(options.template.rawValue)\"")
         lines.append("participants:")
@@ -100,6 +121,9 @@ public struct MarkdownExporter: Sendable {
             lines.append("")
         }
 
+        // 3.5 会中随手记与重点打点（位于议题拆解之后、关联历史会议之前）
+        renderNotesAndBookmarksSection(record: record, into: &lines)
+
         // 4. 关联历史会议（Obsidian 双链）
         if options.includeObsidianWikiLinks,
            let related = record.minutes?.relatedMeetingTitles,
@@ -124,6 +148,83 @@ public struct MarkdownExporter: Sendable {
         toDirectory directoryURL: URL,
         options: MarkdownExportOptions = MarkdownExportOptions()
     ) throws -> MarkdownExportResult {
+        try exportRecord(
+            record: record,
+            toDirectory: directoryURL,
+            markdownFilename: suggestedFilename(for: record),
+            options: options
+        )
+    }
+
+    public func export(
+        record: MeetingRecord,
+        toFileURL fileURL: URL,
+        options: MarkdownExportOptions = MarkdownExportOptions()
+    ) throws -> MarkdownExportResult {
+        let markdown: String
+        if let override = record.customMarkdownOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            markdown = override
+        } else {
+            markdown = render(record: record, options: options, relativeAudioPath: nil)
+        }
+        let parent = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+        return MarkdownExportResult(fileURL: fileURL, markdownContent: markdown)
+    }
+
+    public func exportAll(
+        records: [MeetingRecord],
+        toDirectory directoryURL: URL,
+        options: MarkdownExportOptions = MarkdownExportOptions()
+    ) throws -> [URL] {
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+
+        var usedLowercasedFilenames = Set<String>()
+        var exportedURLs: [URL] = []
+        exportedURLs.reserveCapacity(records.count)
+
+        for record in records {
+            let baseFilename = suggestedFilename(for: record)
+            let baseStem = baseFilename.hasSuffix(".md")
+                ? String(baseFilename.dropLast(3))
+                : baseFilename
+
+            var uniqueFilename = baseFilename
+            if usedLowercasedFilenames.contains(uniqueFilename.lowercased()) {
+                var suffix = 2
+                while true {
+                    let candidate = "\(baseStem)_\(suffix).md"
+                    if !usedLowercasedFilenames.contains(candidate.lowercased()) {
+                        uniqueFilename = candidate
+                        break
+                    }
+                    suffix += 1
+                }
+            }
+            usedLowercasedFilenames.insert(uniqueFilename.lowercased())
+
+            let result = try exportRecord(
+                record: record,
+                toDirectory: directoryURL,
+                markdownFilename: uniqueFilename,
+                options: options
+            )
+            exportedURLs.append(result.fileURL)
+        }
+
+        return exportedURLs
+    }
+
+    // MARK: - Private Helpers
+
+    private func exportRecord(
+        record: MeetingRecord,
+        toDirectory directoryURL: URL,
+        markdownFilename: String,
+        options: MarkdownExportOptions
+    ) throws -> MarkdownExportResult {
         let fm = FileManager.default
         try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
@@ -135,8 +236,11 @@ public struct MarkdownExporter: Sendable {
             let sourceURL = URL(fileURLWithPath: sourcePath)
             let attachmentsDir = directoryURL.appendingPathComponent("attachments", isDirectory: true)
             try fm.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
-            let audioFileName = suggestedFilename(for: record)
-                .replacingOccurrences(of: ".md", with: ".\(sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension)")
+            let ext = sourceURL.pathExtension.isEmpty ? "m4a" : sourceURL.pathExtension
+            let stem = markdownFilename.hasSuffix(".md")
+                ? String(markdownFilename.dropLast(3))
+                : markdownFilename
+            let audioFileName = "\(stem).\(ext)"
             let destinationAudioURL = attachmentsDir.appendingPathComponent(audioFileName)
             if fm.fileExists(atPath: destinationAudioURL.path) {
                 try fm.removeItem(at: destinationAudioURL)
@@ -146,8 +250,14 @@ public struct MarkdownExporter: Sendable {
             relativeAudioPath = "attachments/\(audioFileName)"
         }
 
-        let targetFileURL = directoryURL.appendingPathComponent(suggestedFilename(for: record))
-        let markdown = render(record: record, options: options, relativeAudioPath: relativeAudioPath)
+        let targetFileURL = directoryURL.appendingPathComponent(markdownFilename)
+        let markdown: String
+        if let override = record.customMarkdownOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            markdown = override
+        } else {
+            markdown = render(record: record, options: options, relativeAudioPath: relativeAudioPath)
+        }
         try markdown.write(to: targetFileURL, atomically: true, encoding: .utf8)
 
         return MarkdownExportResult(
@@ -156,20 +266,6 @@ public struct MarkdownExporter: Sendable {
             copiedAudioURL: copiedAudioURL
         )
     }
-
-    public func export(
-        record: MeetingRecord,
-        toFileURL fileURL: URL,
-        options: MarkdownExportOptions = MarkdownExportOptions()
-    ) throws -> MarkdownExportResult {
-        let markdown = render(record: record, options: options, relativeAudioPath: nil)
-        let parent = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
-        return MarkdownExportResult(fileURL: fileURL, markdownContent: markdown)
-    }
-
-    // MARK: - Private Helpers
 
     private func renderMinutesBody(
         _ minutes: MeetingMinutes,
@@ -236,6 +332,31 @@ public struct MarkdownExporter: Sendable {
         }
     }
 
+    private func renderNotesAndBookmarksSection(
+        record: MeetingRecord,
+        into lines: inout [String]
+    ) {
+        let trimmedNotes = record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNotes.isEmpty || !record.bookmarks.isEmpty else { return }
+
+        lines.append("## 会中随手记与重点打点")
+        if !record.bookmarks.isEmpty {
+            let sortedBookmarks = record.bookmarks.sorted { $0.timestamp < $1.timestamp }
+            for bookmark in sortedBookmarks {
+                let rawLabel = bookmark.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawLabel.isEmpty ? "重点标记" : replaceAliases(in: rawLabel, aliases: record.speakerAliases)
+                lines.append("- 🔖 **[\(bookmark.formattedTimestamp)]** \(label)")
+            }
+            if !trimmedNotes.isEmpty {
+                lines.append("")
+            }
+        }
+        if !trimmedNotes.isEmpty {
+            lines.append(replaceAliases(in: trimmedNotes, aliases: record.speakerAliases))
+        }
+        lines.append("")
+    }
+
     private func renderTranscriptSection(
         record: MeetingRecord,
         collapsed: Bool,
@@ -249,12 +370,14 @@ public struct MarkdownExporter: Sendable {
             lines.append("> [!abstract]- 点击展开完整逐字稿（含时间轴）")
             for seg in sorted {
                 let name = record.resolvedSpeakerName(for: seg.speakerID)
-                lines.append("> - **[\(seg.formattedTimestamp)] \(name)**：\(seg.text)")
+                let starPrefix = seg.isStarred ? "⭐ " : ""
+                lines.append("> - **[\(seg.formattedTimestamp)] \(starPrefix)\(name)**：\(seg.text)")
             }
         } else {
             for seg in sorted {
                 let name = record.resolvedSpeakerName(for: seg.speakerID)
-                lines.append("- **[\(seg.formattedTimestamp)] \(name)**：\(seg.text)")
+                let starPrefix = seg.isStarred ? "⭐ " : ""
+                lines.append("- **[\(seg.formattedTimestamp)] \(starPrefix)\(name)**：\(seg.text)")
             }
         }
         lines.append("")

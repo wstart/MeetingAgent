@@ -8,11 +8,27 @@ struct MenuBarView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: viewModel.isRecording ? "record.circle.fill" : "waveform.circle.fill")
-                    .foregroundStyle(viewModel.isRecording ? .red : .accentColor)
+                Image(
+                    systemName: viewModel.isRecording
+                        ? (viewModel.isRecordingPaused ? "pause.circle.fill" : "record.circle.fill")
+                        : "waveform.circle.fill"
+                )
+                .foregroundStyle(
+                    viewModel.isRecording
+                        ? (viewModel.isRecordingPaused ? .orange : .red)
+                        : .accentColor
+                )
                 Text("MeetingAgent (纯离线)")
                     .font(.headline)
                 Spacer()
+                if viewModel.isRecording && viewModel.isRecordingPaused {
+                    Text("已暂停")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                }
             }
 
             Text(viewModel.statusMessage)
@@ -21,9 +37,11 @@ struct MenuBarView: View {
                 .lineLimit(2)
 
             if viewModel.isRecording {
-                Text("已录制：\(TranscriptSegment.formatTime(viewModel.recordingElapsed))")
-                    .font(.title3.monospacedDigit().bold())
-                    .foregroundStyle(.red)
+                Text(
+                    "\(viewModel.isRecordingPaused ? "暂停于" : "已录制")：\(TranscriptSegment.formatTime(viewModel.recordingElapsed))"
+                )
+                .font(.title3.monospacedDigit().bold())
+                .foregroundStyle(viewModel.isRecordingPaused ? .orange : .red)
             }
 
             Divider()
@@ -40,6 +58,31 @@ struct MenuBarView: View {
             .buttonStyle(.borderedProminent)
             .tint(viewModel.isRecording ? .red : .accentColor)
             .disabled(viewModel.isBusy)
+
+            if viewModel.isRecording {
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.togglePauseRecording()
+                    } label: {
+                        Label(
+                            viewModel.isRecordingPaused ? "继续" : "暂停",
+                            systemImage: viewModel.isRecordingPaused ? "play.fill" : "pause.fill"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(viewModel.isRecordingPaused ? .orange : nil)
+
+                    Button {
+                        viewModel.addBookmarkAtCurrentTime()
+                    } label: {
+                        Label("⭐ 记重点打点", systemImage: "bookmark.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .controlSize(.small)
+            }
 
             Button {
                 viewModel.exportMarkdownToDefaultDirectory()
@@ -68,6 +111,6 @@ struct MenuBarView: View {
             .font(.callout)
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 296)
     }
 }

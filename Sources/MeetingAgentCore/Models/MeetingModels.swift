@@ -24,6 +24,7 @@ public struct TranscriptSegment: Identifiable, Codable, Sendable, Equatable {
     public var text: String
     public var source: AudioTrackSource
     public var confidence: Double?
+    public var isStarred: Bool
 
     public init(
         id: UUID = UUID(),
@@ -32,7 +33,8 @@ public struct TranscriptSegment: Identifiable, Codable, Sendable, Equatable {
         speakerID: String,
         text: String,
         source: AudioTrackSource,
-        confidence: Double? = nil
+        confidence: Double? = nil,
+        isStarred: Bool = false
     ) {
         self.id = id
         self.startTime = startTime
@@ -41,6 +43,23 @@ public struct TranscriptSegment: Identifiable, Codable, Sendable, Equatable {
         self.text = text
         self.source = source
         self.confidence = confidence
+        self.isStarred = isStarred
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, startTime, endTime, speakerID, text, source, confidence, isStarred
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        startTime = try c.decode(TimeInterval.self, forKey: .startTime)
+        endTime = try c.decode(TimeInterval.self, forKey: .endTime)
+        speakerID = try c.decode(String.self, forKey: .speakerID)
+        text = try c.decode(String.self, forKey: .text)
+        source = try c.decodeIfPresent(AudioTrackSource.self, forKey: .source) ?? .importedFile
+        confidence = try c.decodeIfPresent(Double.self, forKey: .confidence)
+        isStarred = try c.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
     }
 
     public var formattedTimestamp: String {
@@ -56,6 +75,31 @@ public struct TranscriptSegment: Identifiable, Codable, Sendable, Equatable {
             return String(format: "%02d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - Bookmarks (会中关键时刻打点)
+
+public struct MeetingBookmark: Identifiable, Codable, Sendable, Equatable {
+    public let id: UUID
+    public var timestamp: TimeInterval
+    public var label: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: TimeInterval,
+        label: String = "重点标记",
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.label = label
+        self.createdAt = createdAt
+    }
+
+    public var formattedTimestamp: String {
+        TranscriptSegment.formatTime(timestamp)
     }
 }
 
@@ -118,6 +162,7 @@ public struct TopicSection: Identifiable, Codable, Sendable, Equatable {
 }
 
 public struct MeetingMinutes: Codable, Sendable, Equatable {
+    public var suggestedTitle: String?
     public var oneLineSummary: String
     public var decisions: [DecisionItem]
     public var actionItems: [ActionItem]
@@ -128,6 +173,7 @@ public struct MeetingMinutes: Codable, Sendable, Equatable {
     public var modelUsed: String
 
     public init(
+        suggestedTitle: String? = nil,
         oneLineSummary: String = "",
         decisions: [DecisionItem] = [],
         actionItems: [ActionItem] = [],
@@ -137,6 +183,7 @@ public struct MeetingMinutes: Codable, Sendable, Equatable {
         generatedAt: Date = Date(),
         modelUsed: String = ""
     ) {
+        self.suggestedTitle = suggestedTitle
         self.oneLineSummary = oneLineSummary
         self.decisions = decisions
         self.actionItems = actionItems
@@ -221,10 +268,13 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
     public var audioFilePath: String?
     public var segments: [TranscriptSegment]
     public var speakerAliases: [String: String]
+    public var userNotes: String
+    public var bookmarks: [MeetingBookmark]
     public var minutes: MeetingMinutes?
     public var chatHistory: [AgentChatMessage]
     public var toolProposals: [AgentToolProposal]
     public var lastExportedMarkdownPath: String?
+    public var customMarkdownOverride: String?
 
     public init(
         id: UUID = UUID(),
@@ -234,10 +284,13 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         audioFilePath: String? = nil,
         segments: [TranscriptSegment] = [],
         speakerAliases: [String: String] = ["ME": "我"],
+        userNotes: String = "",
+        bookmarks: [MeetingBookmark] = [],
         minutes: MeetingMinutes? = nil,
         chatHistory: [AgentChatMessage] = [],
         toolProposals: [AgentToolProposal] = [],
-        lastExportedMarkdownPath: String? = nil
+        lastExportedMarkdownPath: String? = nil,
+        customMarkdownOverride: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -246,10 +299,37 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         self.audioFilePath = audioFilePath
         self.segments = segments
         self.speakerAliases = speakerAliases
+        self.userNotes = userNotes
+        self.bookmarks = bookmarks
         self.minutes = minutes
         self.chatHistory = chatHistory
         self.toolProposals = toolProposals
         self.lastExportedMarkdownPath = lastExportedMarkdownPath
+        self.customMarkdownOverride = customMarkdownOverride
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, duration, audioFilePath, segments, speakerAliases
+        case userNotes, bookmarks, minutes, chatHistory, toolProposals
+        case lastExportedMarkdownPath, customMarkdownOverride
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration) ?? 0
+        audioFilePath = try c.decodeIfPresent(String.self, forKey: .audioFilePath)
+        segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        speakerAliases = try c.decodeIfPresent([String: String].self, forKey: .speakerAliases) ?? ["ME": "我"]
+        userNotes = try c.decodeIfPresent(String.self, forKey: .userNotes) ?? ""
+        bookmarks = try c.decodeIfPresent([MeetingBookmark].self, forKey: .bookmarks) ?? []
+        minutes = try c.decodeIfPresent(MeetingMinutes.self, forKey: .minutes)
+        chatHistory = try c.decodeIfPresent([AgentChatMessage].self, forKey: .chatHistory) ?? []
+        toolProposals = try c.decodeIfPresent([AgentToolProposal].self, forKey: .toolProposals) ?? []
+        lastExportedMarkdownPath = try c.decodeIfPresent(String.self, forKey: .lastExportedMarkdownPath)
+        customMarkdownOverride = try c.decodeIfPresent(String.self, forKey: .customMarkdownOverride)
     }
 
     public func resolvedSpeakerName(for speakerID: String) -> String {
@@ -279,10 +359,26 @@ public struct MeetingRecord: Identifiable, Codable, Sendable, Equatable {
         segments
             .sorted { $0.startTime < $1.startTime }
             .map { seg in
-                "[\(seg.formattedTimestamp)] \(resolvedSpeakerName(for: seg.speakerID)): \(seg.text)"
+                let star = seg.isStarred ? "⭐ " : ""
+                return "[\(seg.formattedTimestamp)] \(star)\(resolvedSpeakerName(for: seg.speakerID)): \(seg.text)"
             }
             .joined(separator: "\n")
     }
+
+    /// 判断标题是否仍为系统默认生成的「会议记录 MM-dd HH:mm」占位名
+    public var hasDefaultPlaceholderTitle: Bool {
+        title.hasPrefix("会议记录 ")
+    }
+}
+
+// MARK: - Right Pane Tabs (供快捷键与视图共享)
+
+public enum InspectorPaneTab: String, Codable, Sendable, CaseIterable, Identifiable {
+    case minutes = "结构化纪要"
+    case markdown = "Markdown 预览"
+    case agentChat = "Agent 问答与工具"
+
+    public var id: String { rawValue }
 }
 
 // MARK: - Markdown Templates

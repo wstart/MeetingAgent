@@ -42,8 +42,11 @@ public actor MeetingAgentOrchestrator {
         engine: any LLMEngine,
         onProgress: (@Sendable (AgentProgress) -> Void)? = nil
     ) async throws -> (minutes: MeetingMinutes, newProposals: [AgentToolProposal]) {
+        try Task.checkCancellation()
+
         let fullTranscript = record.plainTranscriptText
-        guard !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedNotes = record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedNotes.isEmpty else {
             return (
                 MeetingMinutes(
                     oneLineSummary: "暂无有效逐字稿内容。",
@@ -56,6 +59,8 @@ public actor MeetingAgentOrchestrator {
         // 1. 检索历史相关会议（RAG）
         onProgress?(AgentProgress(stage: "检索本地历史会议上下文..."))
         let relatedHits = (try? await store.search(query: record.title, limit: 4)) ?? []
+        try Task.checkCancellation()
+
         let filteredRelated = relatedHits.filter { $0.id != record.id }
         let relatedContext: String? = filteredRelated.isEmpty ? nil : filteredRelated
             .map { "-《\($0.title)》：\($0.snippet)" }
@@ -68,6 +73,7 @@ public actor MeetingAgentOrchestrator {
             let chunks = Self.splitTranscript(fullTranscript, maxChunkChars: maxChars)
             var summaries: [String] = []
             for (idx, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
                 onProgress?(AgentProgress(stage: "长会议分块压缩 (\(idx + 1)/\(chunks.count))..."))
                 let chunkReply = try await engine.generate(
                     request: LLMGenerationRequest(
@@ -78,6 +84,7 @@ public actor MeetingAgentOrchestrator {
                     ),
                     onToken: nil
                 )
+                try Task.checkCancellation()
                 summaries.append("【第 \(idx + 1) 段摘要】\n\(MeetingPromptBuilder.stripThinkingAndCodeFence(chunkReply))")
             }
             effectiveInput = summaries.joined(separator: "\n\n")
@@ -86,12 +93,15 @@ public actor MeetingAgentOrchestrator {
         }
 
         // 3. Reduce / 主体结构化纪要生成
+        try Task.checkCancellation()
         onProgress?(AgentProgress(stage: "正在由 \(engine.displayName) 生成结构化纪要..."))
         let systemPrompt = MeetingPromptBuilder.minutesSystemPrompt(template: template)
         let userPrompt = MeetingPromptBuilder.minutesUserPrompt(
             title: record.title,
             transcript: effectiveInput,
-            relatedContext: relatedContext
+            relatedContext: relatedContext,
+            userNotes: record.userNotes,
+            bookmarks: record.bookmarks
         )
 
         let streamBuffer = StreamingBuffer()
@@ -107,6 +117,7 @@ public actor MeetingAgentOrchestrator {
                 onProgress?(AgentProgress(stage: "正在生成结构化纪要...", streamingPreview: snapshot))
             }
         )
+        try Task.checkCancellation()
 
         var minutes = MeetingPromptBuilder.parseMinutesJSON(generated, modelUsed: engine.displayName)
         minutes.relatedMeetingTitles = filteredRelated.map(\.title)
@@ -131,8 +142,12 @@ public actor MeetingAgentOrchestrator {
         engine: any LLMEngine,
         onToken: (@Sendable (String) -> Void)? = nil
     ) async throws -> (reply: String, proposals: [AgentToolProposal]) {
+        try Task.checkCancellation()
+
         // 检索跨会议上下文
         let hits = (try? await store.search(query: question, limit: 5)) ?? []
+        try Task.checkCancellation()
+
         let crossMeetingBlock = hits
             .filter { $0.id != record.id }
             .map { "- 历史会议《\($0.title)》：\($0.snippet)" }
@@ -149,6 +164,17 @@ public actor MeetingAgentOrchestrator {
             let list = items.map { "- @\(record.resolvedSpeakerName(for: $0.owner)): \($0.title)" }.joined(separator: "\n")
             contextParts.append("【行动项】\n\(list)")
         }
+        let trimmedNotes = record.userNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNotes.isEmpty {
+            contextParts.append("【会中随手记】\n\(trimmedNotes)")
+        }
+        if !record.bookmarks.isEmpty {
+            let bmLines = record.bookmarks
+                .sorted { $0.timestamp < $1.timestamp }
+                .map { "- [\($0.formattedTimestamp)] \($0.label)" }
+                .joined(separator: "\n")
+            contextParts.append("【重点打点】\n\(bmLines)")
+        }
         if !transcriptSlice.isEmpty {
             contextParts.append("【当前会议逐字稿片段】\n\(transcriptSlice)")
         }
@@ -157,6 +183,7 @@ public actor MeetingAgentOrchestrator {
         }
         contextParts.append("【用户问题】\n\(question)")
 
+        try Task.checkCancellation()
         let raw = try await engine.generate(
             request: LLMGenerationRequest(
                 systemPrompt: MeetingPromptBuilder.agentQASystemPrompt(),
@@ -166,6 +193,7 @@ public actor MeetingAgentOrchestrator {
             ),
             onToken: onToken
         )
+        try Task.checkCancellation()
 
         let parsed = MeetingPromptBuilder.parseToolProposals(from: raw)
         return (reply: parsed.cleanReply, proposals: parsed.proposals)
