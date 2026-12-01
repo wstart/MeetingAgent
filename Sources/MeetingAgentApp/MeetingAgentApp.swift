@@ -11,9 +11,9 @@ struct MeetingAgentApp: App {
                 .environmentObject(viewModel)
                 .environmentObject(viewModel.playback)
                 .environmentObject(viewModel.downloads)
-                .frame(minWidth: 1080, minHeight: 680)
+                .frame(minWidth: 1120, minHeight: 680)
         }
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 1380, height: 820)
         .commands {
             CommandMenu("会议操作") {
                 Button(viewModel.isRecording ? "停止录音" : "开始录音") {

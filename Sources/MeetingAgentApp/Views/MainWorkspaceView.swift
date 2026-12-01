@@ -22,17 +22,34 @@ private final class DroppedURLCollector: @unchecked Sendable {
 
 struct MainWorkspaceView: View {
     @EnvironmentObject private var viewModel: AppViewModel
+    @State private var showSidebar = true
     @State private var showSettingsSheet = false
     @State private var isDropTargeted = false
     @State private var pulseActive = false
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
+        HSplitView {
+            if showSidebar {
+                sidebar
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 480)
+                    .layoutPriority(1)
+            }
+
             detailContent
+                .frame(minWidth: 740, maxWidth: .infinity)
         }
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showSidebar.toggle()
+                    }
+                } label: {
+                    Label("切换侧边栏", systemImage: "sidebar.left")
+                }
+                .help(showSidebar ? "收起会议列表侧边栏" : "展开会议列表侧边栏")
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 recordingControlButton
 
@@ -273,14 +290,26 @@ struct MainWorkspaceView: View {
             } else {
                 List(selection: $viewModel.selectedMeetingID) {
                     ForEach(viewModel.filteredMeetings) { meeting in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 5) {
                             Text(meeting.title)
-                                .font(.headline)
-                                .lineLimit(1)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if let summary = meeting.minutes?.oneLineSummary.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !summary.isEmpty {
+                                Text(summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+
                             HStack(spacing: 6) {
-                                Text(meeting.createdAt, style: .date)
+                                Text(meeting.createdAt.formatted(date: .numeric, time: .shortened))
+                                    .lineLimit(1)
                                 Text("·")
                                 Text(TranscriptSegment.formatTime(meeting.duration))
+                                Spacer(minLength: 4)
                                 if meeting.minutes != nil {
                                     Image(systemName: "sparkles")
                                         .foregroundStyle(.blue)
@@ -297,10 +326,12 @@ struct MainWorkspaceView: View {
                                         .help("包含 \(meeting.bookmarks.count) 个重点打点")
                                 }
                             }
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(meeting.title)
                         .tag(meeting.id)
                         .contextMenu {
                             Button("一键导出 Markdown") {
@@ -327,7 +358,7 @@ struct MainWorkspaceView: View {
                         }
                     }
                 }
-                .listStyle(.sidebar)
+                .listStyle(.inset)
             }
 
             Divider()
@@ -337,28 +368,31 @@ struct MainWorkspaceView: View {
                 } label: {
                     Label("新建示例", systemImage: "plus.circle")
                         .font(.caption)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderless)
 
                 Button {
                     viewModel.exportAllMeetingsToDefaultDirectory()
                 } label: {
-                    Label("批量导出全部 .md", systemImage: "square.and.arrow.up.on.square")
+                    Label("全部导出", systemImage: "square.and.arrow.up.on.square")
                         .font(.caption)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderless)
                 .disabled(viewModel.meetings.isEmpty)
                 .help("将所有本地会议记录批量导出为 Markdown (⌘⇧E)")
 
-                Spacer()
-                Text("离线模式")
+                Spacer(minLength: 4)
+                Text("共 \(viewModel.meetings.count) 场")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .navigationSplitViewColumnWidth(min: 230, ideal: 270, max: 330)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     // MARK: - Detail Workspace
@@ -373,9 +407,9 @@ struct MainWorkspaceView: View {
             if let record = viewModel.selectedMeeting {
                 HSplitView {
                     TranscriptPaneView(record: record)
-                        .frame(minWidth: 360, idealWidth: 440)
+                        .frame(minWidth: 330, idealWidth: 410)
                     MinutesAgentPaneView(record: record)
-                        .frame(minWidth: 460)
+                        .frame(minWidth: 410)
                 }
             } else {
                 ContentUnavailableView(
