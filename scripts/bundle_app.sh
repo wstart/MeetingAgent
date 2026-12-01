@@ -29,6 +29,9 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUN
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/MeetingAgent"
 cp "$ROOT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -f "$ROOT_DIR/Assets/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 # 拷贝所有 SwiftPM / MLX Metal Shader 资源 Bundle（包含 mlx-swift_Cmlx.bundle 的 default.metallib）
 for bundle in "$PRODUCTS_DIR"/*.bundle; do

@@ -45,6 +45,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var enableDiarization: Bool
     public var speechLocaleIdentifier: String
     public var llmBackend: LLMBackendKind
+    public var modelScopeBaseURL: String
+    public var fluidAudioRegistryURL: String
     public var mlxModelIDOrPath: String
     public var defaultExportDirectory: String
     public var markdownTemplate: MarkdownTemplateStyle
@@ -58,7 +60,9 @@ public struct AppSettings: Codable, Sendable, Equatable {
         enableDiarization: Bool = true,
         speechLocaleIdentifier: String = "zh-CN",
         llmBackend: LLMBackendKind = .mlxLocal,
-        mlxModelIDOrPath: String = "",
+        modelScopeBaseURL: String = "https://modelscope.cn",
+        fluidAudioRegistryURL: String = "https://hf-mirror.com",
+        mlxModelIDOrPath: String = "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit",
         defaultExportDirectory: String = AppSettings.defaultMeetingsDirectory().path,
         markdownTemplate: MarkdownTemplateStyle = .standard,
         includeCollapsedTranscriptInMarkdown: Bool = true,
@@ -70,6 +74,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.enableDiarization = enableDiarization
         self.speechLocaleIdentifier = speechLocaleIdentifier
         self.llmBackend = llmBackend
+        self.modelScopeBaseURL = modelScopeBaseURL
+        self.fluidAudioRegistryURL = fluidAudioRegistryURL
         self.mlxModelIDOrPath = mlxModelIDOrPath
         self.defaultExportDirectory = defaultExportDirectory
         self.markdownTemplate = markdownTemplate
@@ -77,6 +83,37 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.includeObsidianWikiLinks = includeObsidianWikiLinks
         self.autoExportMarkdownAfterMinutes = autoExportMarkdownAfterMinutes
         self.copyAudioAlongsideMarkdown = copyAudioAlongsideMarkdown
+    }
+
+    public static let recommendedModelScopeURLs: [(label: String, url: String)] = [
+        ("Qwen3-4B-MLX-4bit (约 2.5GB，轻量快速)", "https://modelscope.cn/models/Qwen/Qwen3-4B-MLX-4bit"),
+        ("Qwen3-8B-MLX-4bit (约 4.6GB，推荐主力)", "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit"),
+        ("Qwen3-14B-MLX-4bit (约 8.2GB，高精度)", "https://modelscope.cn/models/Qwen/Qwen3-14B-MLX-4bit")
+    ]
+
+    private enum CodingKeys: String, CodingKey {
+        case transcriptionBackend, enableDiarization, speechLocaleIdentifier
+        case llmBackend, modelScopeBaseURL, fluidAudioRegistryURL, mlxModelIDOrPath
+        case defaultExportDirectory, markdownTemplate
+        case includeCollapsedTranscriptInMarkdown, includeObsidianWikiLinks
+        case autoExportMarkdownAfterMinutes, copyAudioAlongsideMarkdown
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transcriptionBackend = try c.decodeIfPresent(TranscriptionBackendKind.self, forKey: .transcriptionBackend) ?? .fluidAudio
+        enableDiarization = try c.decodeIfPresent(Bool.self, forKey: .enableDiarization) ?? true
+        speechLocaleIdentifier = try c.decodeIfPresent(String.self, forKey: .speechLocaleIdentifier) ?? "zh-CN"
+        llmBackend = try c.decodeIfPresent(LLMBackendKind.self, forKey: .llmBackend) ?? .mlxLocal
+        modelScopeBaseURL = try c.decodeIfPresent(String.self, forKey: .modelScopeBaseURL) ?? "https://modelscope.cn"
+        fluidAudioRegistryURL = try c.decodeIfPresent(String.self, forKey: .fluidAudioRegistryURL) ?? "https://hf-mirror.com"
+        mlxModelIDOrPath = try c.decodeIfPresent(String.self, forKey: .mlxModelIDOrPath) ?? "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit"
+        defaultExportDirectory = try c.decodeIfPresent(String.self, forKey: .defaultExportDirectory) ?? AppSettings.defaultMeetingsDirectory().path
+        markdownTemplate = try c.decodeIfPresent(MarkdownTemplateStyle.self, forKey: .markdownTemplate) ?? .standard
+        includeCollapsedTranscriptInMarkdown = try c.decodeIfPresent(Bool.self, forKey: .includeCollapsedTranscriptInMarkdown) ?? true
+        includeObsidianWikiLinks = try c.decodeIfPresent(Bool.self, forKey: .includeObsidianWikiLinks) ?? true
+        autoExportMarkdownAfterMinutes = try c.decodeIfPresent(Bool.self, forKey: .autoExportMarkdownAfterMinutes) ?? false
+        copyAudioAlongsideMarkdown = try c.decodeIfPresent(Bool.self, forKey: .copyAudioAlongsideMarkdown) ?? false
     }
 
     public static func defaultMeetingsDirectory() -> URL {
@@ -91,21 +128,41 @@ public struct AppSettings: Codable, Sendable, Equatable {
         return base.appendingPathComponent("MeetingAgent", isDirectory: true)
     }
 
-    /// 扫描本机 `~/.cache/huggingface/hub` 中已下载的纯文本 MLX 模型，优先支持离线零下载直接加载。
+    /// 扫描本机 ModelScope 缓存与 `~/.cache/huggingface/hub` 中已下载的纯文本 MLX 模型，优先支持离线零下载直接加载。
     public static func discoverLocalMLXModels(
         hubDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub", isDirectory: true)
+            .appendingPathComponent(".cache/huggingface/hub", isDirectory: true),
+        modelScopeCacheDirectory: URL = ModelScopeDownloader.defaultCacheDirectory()
     ) -> [LocalMLXModelCandidate] {
         let fm = FileManager.default
+        var candidates: [LocalMLXModelCandidate] = []
+
+        // 1. 优先扫描本应用从 ModelScope 下载的本地模型
+        if let msDirs = try? fm.contentsOfDirectory(
+            at: modelScopeCacheDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for dir in msDirs where ModelScopeDownloader.hasCompleteLocalModel(at: dir) {
+                let readable = "ModelScope: " + dir.lastPathComponent.replacingOccurrences(of: "--", with: "/")
+                candidates.append(
+                    LocalMLXModelCandidate(
+                        id: dir.path,
+                        displayName: readable,
+                        snapshotPath: dir.path
+                    )
+                )
+            }
+        }
+
+        // 2. 扫描 ~/.cache/huggingface/hub 中的已有本地模型
         guard let entries = try? fm.contentsOfDirectory(
             at: hubDirectory,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return []
+            return candidates
         }
-
-        var candidates: [LocalMLXModelCandidate] = []
         for dir in entries where dir.lastPathComponent.hasPrefix("models--") {
             let folderName = dir.lastPathComponent
             let lower = folderName.lowercased()

@@ -30,6 +30,13 @@ public actor FluidAudioEngine: TranscriptionEngine {
 
     public init() {}
 
+    public func configureRegistry(baseURL: String) {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            ModelRegistry.baseURL = trimmed
+        }
+    }
+
     public func transcribeFile(
         url: URL,
         source: AudioTrackSource,

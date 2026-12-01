@@ -32,6 +32,11 @@ final class AppViewModel: ObservableObject {
     @Published var chatInput: String = ""
     @Published var isChatGenerating: Bool = false
 
+    // ModelScope Download State
+    @Published var isDownloadingModel: Bool = false
+    @Published var modelDownloadProgress: Double = 0
+    @Published var modelDownloadStatus: String = ""
+
     private let captureManager = AudioCaptureManager()
     private let appleSpeechEngine = AppleSpeechEngine()
     private let fluidAudioEngine = FluidAudioEngine()
@@ -46,6 +51,9 @@ final class AppViewModel: ObservableObject {
 
     init() {
         bootstrapStore()
+        Task {
+            await fluidAudioEngine.configureRegistry(baseURL: settings.fluidAudioRegistryURL)
+        }
     }
 
     var selectedMeeting: MeetingRecord? {
@@ -91,12 +99,56 @@ final class AppViewModel: ObservableObject {
 
     func saveSettings() {
         SettingsStorage.save(settings)
-        // 若 MLX 模型路径改变，重置缓存的容器以便下次重新加载
-        if let current = mlxLLMEngine, current.modelIDOrPath != settings.mlxModelIDOrPath {
+        Task {
+            await fluidAudioEngine.configureRegistry(baseURL: settings.fluidAudioRegistryURL)
+        }
+        // 若 MLX 模型路径或 ModelScope 源改变，重置缓存的容器以便下次重新加载
+        if let current = mlxLLMEngine,
+           current.modelIDOrPath != settings.mlxModelIDOrPath || current.modelScopeBaseURL != settings.modelScopeBaseURL {
             Task { await current.unload() }
             mlxLLMEngine = nil
         }
         showToast("设置已保存")
+    }
+
+    func downloadCurrentModelFromModelScope() {
+        guard !isDownloadingModel else { return }
+        let target = settings.mlxModelIDOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            errorBanner = "请先填写 ModelScope 模型链接或模型 ID"
+            return
+        }
+        isDownloadingModel = true
+        modelDownloadProgress = 0
+        modelDownloadStatus = "正在连接 ModelScope 获取文件列表..."
+        errorBanner = nil
+
+        let engine = MLXLLMEngine(
+            modelIDOrPath: target,
+            modelScopeBaseURL: settings.modelScopeBaseURL
+        )
+        Task {
+            do {
+                let localURL = try await engine.preDownloadFromModelScope { [weak self] fraction in
+                    Task { @MainActor in
+                        self?.modelDownloadProgress = fraction
+                        let pct = Int((fraction * 100).rounded())
+                        self?.modelDownloadStatus = "正在从 ModelScope 下载模型权重：\(pct)%"
+                    }
+                }
+                self.isDownloadingModel = false
+                self.modelDownloadProgress = 1.0
+                self.modelDownloadStatus = "下载完成：\(localURL.lastPathComponent)"
+                self.settings.mlxModelIDOrPath = localURL.path
+                self.refreshLocalMLXModels()
+                self.saveSettings()
+                self.showToast("已从 ModelScope 下载并切换到本地离线模型")
+            } catch {
+                self.isDownloadingModel = false
+                self.modelDownloadStatus = "下载失败"
+                self.errorBanner = error.localizedDescription
+            }
+        }
     }
 
     func refreshLocalMLXModels() {
@@ -609,10 +661,15 @@ final class AppViewModel: ObservableObject {
         case .appleFoundation:
             return appleLLMEngine
         case .mlxLocal:
-            if let existing = mlxLLMEngine, existing.modelIDOrPath == settings.mlxModelIDOrPath {
+            if let existing = mlxLLMEngine,
+               existing.modelIDOrPath == settings.mlxModelIDOrPath,
+               existing.modelScopeBaseURL == settings.modelScopeBaseURL {
                 return existing
             }
-            let engine = MLXLLMEngine(modelIDOrPath: settings.mlxModelIDOrPath)
+            let engine = MLXLLMEngine(
+                modelIDOrPath: settings.mlxModelIDOrPath,
+                modelScopeBaseURL: settings.modelScopeBaseURL
+            )
             mlxLLMEngine = engine
             return engine
         }

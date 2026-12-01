@@ -299,3 +299,23 @@ private actor MockLLMEngine: LLMEngine {
     #expect(proposals[0].kind == .createReminder)
     #expect(proposals[0].title == "提交架构文档")
 }
+
+// MARK: - 5. ModelScope URL Parsing & File Pattern Matching Tests
+
+@Test func modelScopeURLParserAndGlobMatcher() throws {
+    let fullURL = try ModelScopeRepoReference.parse("https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit")
+    #expect(fullURL.baseURL == "https://modelscope.cn")
+    #expect(fullURL.repoID == "Qwen/Qwen3-8B-MLX-4bit")
+    #expect(fullURL.fileDownloadURL(for: "config.json")?.absoluteString == "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit/resolve/master/config.json")
+
+    let filesSubpage = try ModelScopeRepoReference.parse("https://www.modelscope.cn/models/mlx-community/Qwen3-8B-4bit/files")
+    #expect(filesSubpage.repoID == "mlx-community/Qwen3-8B-4bit")
+
+    let shortID = try ModelScopeRepoReference.parse("Qwen/Qwen3-14B-MLX-4bit")
+    #expect(shortID.baseURL == "https://modelscope.cn")
+    #expect(shortID.repoID == "Qwen/Qwen3-14B-MLX-4bit")
+
+    #expect(ModelScopeDownloader.matches(path: "model-00001-of-00002.safetensors", patterns: ["*.safetensors", "*.json"]))
+    #expect(ModelScopeDownloader.matches(path: "tokenizer_config.json", patterns: ["*.safetensors", "*.json"]))
+    #expect(!ModelScopeDownloader.matches(path: "README.md", patterns: ["*.safetensors", "*.json"]))
+}

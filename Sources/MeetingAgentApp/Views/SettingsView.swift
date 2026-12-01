@@ -30,9 +30,13 @@ struct SettingsView: View {
                 .onChange(of: viewModel.settings.speechLocaleIdentifier) { _, _ in
                     viewModel.saveSettings()
                 }
+
+                TextField("语音模型镜像源 URL (FluidAudio)", text: $viewModel.settings.fluidAudioRegistryURL)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { viewModel.saveSettings() }
             }
 
-            Section("离线大模型 Agent 引擎") {
+            Section("离线大模型 Agent（ModelScope 下载）") {
                 Picker("LLM 后端", selection: $viewModel.settings.llmBackend) {
                     ForEach(LLMBackendKind.allCases) { kind in
                         Text(kind.displayName).tag(kind)
@@ -43,9 +47,13 @@ struct SettingsView: View {
                 }
 
                 if viewModel.settings.llmBackend == .mlxLocal {
+                    TextField("ModelScope 站点 URL", text: $viewModel.settings.modelScopeBaseURL)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { viewModel.saveSettings() }
+
                     if !viewModel.discoveredMLXModels.isEmpty {
                         Picker("本机已缓存 MLX 模型", selection: $viewModel.settings.mlxModelIDOrPath) {
-                            Text("手动指定...").tag("")
+                            Text("手动指定 / ModelScope 链接...").tag("")
                             ForEach(viewModel.discoveredMLXModels) { candidate in
                                 Text(candidate.displayName).tag(candidate.snapshotPath)
                             }
@@ -55,19 +63,59 @@ struct SettingsView: View {
                         }
                     }
 
-                    HStack {
+                    VStack(alignment: .leading, spacing: 6) {
                         TextField(
-                            "本地权重目录路径 或 HF 模型 ID (如 mlx-community/Qwen3-8B-4bit)",
+                            "ModelScope URL (如 https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit) 或本地目录",
                             text: $viewModel.settings.mlxModelIDOrPath
                         )
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { viewModel.saveSettings() }
 
-                        Button("选择目录...") {
-                            viewModel.chooseLocalMLXModelDirectory()
+                        HStack(spacing: 8) {
+                            Button {
+                                viewModel.downloadCurrentModelFromModelScope()
+                            } label: {
+                                Label(
+                                    viewModel.isDownloadingModel ? "下载中..." : "从 ModelScope 下载",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isDownloadingModel)
+
+                            Button("选择本地目录...") {
+                                viewModel.chooseLocalMLXModelDirectory()
+                            }
+
+                            Button("刷新扫描") {
+                                viewModel.refreshLocalMLXModels()
+                            }
                         }
-                        Button("刷新扫描") {
-                            viewModel.refreshLocalMLXModels()
+
+                        if viewModel.isDownloadingModel || !viewModel.modelDownloadStatus.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if viewModel.isDownloadingModel {
+                                    ProgressView(value: viewModel.modelDownloadProgress)
+                                }
+                                Text(viewModel.modelDownloadStatus)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("推荐 ModelScope 模型：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(AppSettings.recommendedModelScopeURLs, id: \.url) { preset in
+                                Button(preset.label.components(separatedBy: " ").first ?? preset.label) {
+                                    viewModel.settings.mlxModelIDOrPath = preset.url
+                                    viewModel.saveSettings()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help(preset.label)
+                            }
                         }
                     }
                 } else {
