@@ -33,6 +33,7 @@ final class AppViewModel: ObservableObject {
     @Published var isChatGenerating: Bool = false
 
     // ModelScope Download State
+    @Published var modelScopeDownloadURL: String = "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit"
     @Published var isDownloadingModel: Bool = false
     @Published var modelDownloadProgress: Double = 0
     @Published var modelDownloadStatus: String = ""
@@ -113,9 +114,9 @@ final class AppViewModel: ObservableObject {
 
     func downloadCurrentModelFromModelScope() {
         guard !isDownloadingModel else { return }
-        let target = settings.mlxModelIDOrPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = modelScopeDownloadURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else {
-            errorBanner = "请先填写 ModelScope 模型链接或模型 ID"
+            errorBanner = "请先填写 ModelScope 模型链接（例如 https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit）"
             return
         }
         isDownloadingModel = true
@@ -145,7 +146,7 @@ final class AppViewModel: ObservableObject {
                 self.showToast("已从 ModelScope 下载并切换到本地离线模型")
             } catch {
                 self.isDownloadingModel = false
-                self.modelDownloadStatus = "下载失败"
+                self.modelDownloadStatus = "下载失败：\(error.localizedDescription)"
                 self.errorBanner = error.localizedDescription
             }
         }

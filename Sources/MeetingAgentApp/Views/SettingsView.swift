@@ -47,13 +47,9 @@ struct SettingsView: View {
                 }
 
                 if viewModel.settings.llmBackend == .mlxLocal {
-                    TextField("ModelScope 站点 URL", text: $viewModel.settings.modelScopeBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { viewModel.saveSettings() }
-
                     if !viewModel.discoveredMLXModels.isEmpty {
-                        Picker("本机已缓存 MLX 模型", selection: $viewModel.settings.mlxModelIDOrPath) {
-                            Text("手动指定 / ModelScope 链接...").tag("")
+                        Picker("当前使用的本机离线模型", selection: $viewModel.settings.mlxModelIDOrPath) {
+                            Text("手动指定本地目录...").tag("")
                             ForEach(viewModel.discoveredMLXModels) { candidate in
                                 Text(candidate.displayName).tag(candidate.snapshotPath)
                             }
@@ -63,33 +59,54 @@ struct SettingsView: View {
                         }
                     }
 
+                    HStack {
+                        TextField("当前离线模型路径（本地文件夹）", text: $viewModel.settings.mlxModelIDOrPath)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { viewModel.saveSettings() }
+                        Button("选择目录...") {
+                            viewModel.chooseLocalMLXModelDirectory()
+                        }
+                        Button("刷新") {
+                            viewModel.refreshLocalMLXModels()
+                        }
+                    }
+
+                    Divider()
+
                     VStack(alignment: .leading, spacing: 6) {
+                        Text("从 ModelScope 下载新模型（下载后自动切换并离线可用）")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+
                         TextField(
-                            "ModelScope URL (如 https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit) 或本地目录",
-                            text: $viewModel.settings.mlxModelIDOrPath
+                            "粘贴 ModelScope 链接，如 https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit",
+                            text: $viewModel.modelScopeDownloadURL
                         )
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit { viewModel.saveSettings() }
 
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("一键填入推荐：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(AppSettings.recommendedModelScopeURLs, id: \.url) { preset in
+                                Button(preset.label.components(separatedBy: " ").first ?? preset.label) {
+                                    viewModel.modelScopeDownloadURL = preset.url
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help(preset.label)
+                            }
+                            Spacer()
                             Button {
                                 viewModel.downloadCurrentModelFromModelScope()
                             } label: {
                                 Label(
-                                    viewModel.isDownloadingModel ? "下载中..." : "从 ModelScope 下载",
+                                    viewModel.isDownloadingModel ? "下载中..." : "开始从 ModelScope 下载",
                                     systemImage: "arrow.down.circle.fill"
                                 )
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(viewModel.isDownloadingModel)
-
-                            Button("选择本地目录...") {
-                                viewModel.chooseLocalMLXModelDirectory()
-                            }
-
-                            Button("刷新扫描") {
-                                viewModel.refreshLocalMLXModels()
-                            }
                         }
 
                         if viewModel.isDownloadingModel || !viewModel.modelDownloadStatus.isEmpty {
@@ -99,22 +116,8 @@ struct SettingsView: View {
                                 }
                                 Text(viewModel.modelDownloadStatus)
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            Text("推荐 ModelScope 模型：")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ForEach(AppSettings.recommendedModelScopeURLs, id: \.url) { preset in
-                                Button(preset.label.components(separatedBy: " ").first ?? preset.label) {
-                                    viewModel.settings.mlxModelIDOrPath = preset.url
-                                    viewModel.saveSettings()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .help(preset.label)
+                                    .foregroundStyle(viewModel.modelDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
+                                    .textSelection(.enabled)
                             }
                         }
                     }

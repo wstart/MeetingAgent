@@ -72,9 +72,14 @@ public struct ModelScopeRepoReference: Sendable, Equatable {
             throw ModelScopeDownloadError.invalidModelIdentifier(raw)
         }
 
+        // 显式拒绝本地文件系统路径，防止把 /Users/xxx/... 误解析为 ModelScope 仓库 Users/xxx
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
+            throw ModelScopeDownloadError.invalidModelIdentifier(raw)
+        }
+
         let clean = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let segments = clean.split(separator: "/").map(String.init)
-        guard segments.count >= 2 else {
+        guard segments.count == 2, !segments[0].isEmpty, !segments[1].isEmpty else {
             throw ModelScopeDownloadError.invalidModelIdentifier(raw)
         }
         return ModelScopeRepoReference(
@@ -157,12 +162,12 @@ public struct ModelScopeDownloader: Downloader, Sendable {
             return targetDir
         }
 
-        let remoteFiles = try await fetchRemoteFiles(for: ref)
+        let (resolvedRef, remoteFiles) = try await fetchRemoteFilesWithFallback(for: ref)
         let matchedFiles = remoteFiles.filter { entry in
             entry.type == "blob" && Self.matches(path: entry.path, patterns: patterns)
         }
         guard !matchedFiles.isEmpty else {
-            throw ModelScopeDownloadError.emptyFileList(ref.repoID)
+            throw ModelScopeDownloadError.emptyFileList(resolvedRef.repoID)
         }
 
         let totalBytes = max(1, matchedFiles.reduce(Int64(0)) { $0 + max(1, $1.size) })
@@ -186,7 +191,7 @@ public struct ModelScopeDownloader: Downloader, Sendable {
                 continue
             }
 
-            guard let downloadURL = ref.fileDownloadURL(for: file.path) else {
+            guard let downloadURL = resolvedRef.fileDownloadURL(for: file.path) else {
                 throw ModelScopeDownloadError.invalidModelIdentifier(file.path)
             }
 
@@ -214,6 +219,27 @@ public struct ModelScopeDownloader: Downloader, Sendable {
         let path: String
         let size: Int64
         let type: String
+    }
+
+    private func fetchRemoteFilesWithFallback(
+        for ref: ModelScopeRepoReference
+    ) async throws -> (ModelScopeRepoReference, [RemoteFileEntry]) {
+        do {
+            let files = try await fetchRemoteFiles(for: ref)
+            return (ref, files)
+        } catch let firstError {
+            // 某些 ModelScope 仓库默认分支为 main 而非 master，自动回退尝试一次
+            let alternateRevision = (ref.revision == "master") ? "main" : "master"
+            let altRef = ModelScopeRepoReference(
+                baseURL: ref.baseURL,
+                repoID: ref.repoID,
+                revision: alternateRevision
+            )
+            if let files = try? await fetchRemoteFiles(for: altRef), !files.isEmpty {
+                return (altRef, files)
+            }
+            throw firstError
+        }
     }
 
     private func fetchRemoteFiles(for ref: ModelScopeRepoReference) async throws -> [RemoteFileEntry] {

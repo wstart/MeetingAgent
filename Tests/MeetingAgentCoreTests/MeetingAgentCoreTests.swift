@@ -315,6 +315,14 @@ private actor MockLLMEngine: LLMEngine {
     #expect(shortID.baseURL == "https://modelscope.cn")
     #expect(shortID.repoID == "Qwen/Qwen3-14B-MLX-4bit")
 
+    // 回归测试：绝不能把本地文件系统路径误解析为 ModelScope repoID（如 /Users/bbc/... -> Users/bbc）
+    #expect(throws: ModelScopeDownloadError.self) {
+        _ = try ModelScopeRepoReference.parse("/Users/bbc/.cache/huggingface/hub/models--mlx-community--Qwen3-0.6B-bf16")
+    }
+    #expect(throws: ModelScopeDownloadError.self) {
+        _ = try ModelScopeRepoReference.parse("~/models/Qwen3-8B")
+    }
+
     #expect(ModelScopeDownloader.matches(path: "model-00001-of-00002.safetensors", patterns: ["*.safetensors", "*.json"]))
     #expect(ModelScopeDownloader.matches(path: "tokenizer_config.json", patterns: ["*.safetensors", "*.json"]))
     #expect(!ModelScopeDownloader.matches(path: "README.md", patterns: ["*.safetensors", "*.json"]))
