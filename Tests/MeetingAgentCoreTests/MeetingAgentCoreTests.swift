@@ -327,3 +327,27 @@ private actor MockLLMEngine: LLMEngine {
     #expect(ModelScopeDownloader.matches(path: "tokenizer_config.json", patterns: ["*.safetensors", "*.json"]))
     #expect(!ModelScopeDownloader.matches(path: "README.md", patterns: ["*.safetensors", "*.json"]))
 }
+
+// MARK: - 6. Real Local SenseVoice Offline Transcription Verification (仅用合成文件，零麦克风)
+
+@Test func fluidAudioLocalSenseVoiceTranscribesSyntheticChineseWAV() async throws {
+    let wavURL = URL(fileURLWithPath: "/tmp/meeting_tts_zh.wav")
+    let status = FluidAudioEngine.inspectModelStatus()
+    guard FileManager.default.fileExists(atPath: wavURL.path), status.senseVoiceReady else {
+        return
+    }
+
+    let engine = FluidAudioEngine()
+    let segments = try await engine.transcribeFile(
+        url: wavURL,
+        source: .importedFile,
+        defaultSpeakerID: "ME",
+        enableDiarization: false,
+        localeIdentifier: "zh-CN",
+        onProgress: nil
+    )
+    let joined = segments.map(\.text).joined(separator: " ")
+    print("SenseVoice real transcript:", joined)
+    #expect(!segments.isEmpty)
+    #expect(joined.contains("会议") || joined.contains("评审") || joined.contains("导出"))
+}

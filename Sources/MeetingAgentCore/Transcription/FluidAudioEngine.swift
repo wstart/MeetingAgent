@@ -198,7 +198,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
                 fallback: Self.defaultSenseVoiceDirectory()
             )
             if SenseVoiceModels.modelsExist(at: localDir, precision: .fp16) {
-                onProgress?(TranscriptionProgress(stage: "从本地离线加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: 0.15))
+                onProgress?(TranscriptionProgress(stage: "从本地离线加载 SenseVoice CoreML 模型（首次需 ANE 编译约 2 分钟，后续秒开）...", fractionCompleted: 0.15))
                 let loaded = try SenseVoiceModels.load(from: localDir, precision: .fp16)
                 senseVoice = SenseVoiceManager(models: loaded)
             } else {

@@ -277,7 +277,11 @@ final class AppViewModel: ObservableObject {
             selectedMeetingID = record.id
             try await store?.save(record)
 
-            if recorded.systemAudioAppearedSilent && captureSystemAudio {
+            if recorded.micAppearedSilent && recorded.systemAudioAppearedSilent {
+                errorBanner = "本次录音双轨均为静音（0 音量），请检查「系统设置 → 声音 → 输入设备」及麦克风/系统音频录制权限。"
+            } else if recorded.micAppearedSilent {
+                showToast("未捕获到麦克风声音，请检查默认输入设备或麦克风是否静音。")
+            } else if recorded.systemAudioAppearedSilent && captureSystemAudio {
                 showToast("未捕获到系统音频，若需录制对方声音请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」授权。")
             }
 
@@ -342,6 +346,53 @@ final class AppViewModel: ObservableObject {
             isRecording = false
             errorBanner = error.localizedDescription
             statusMessage = "处理失败"
+        }
+    }
+
+    // MARK: - Re-transcribe Existing Meeting Audio
+
+    func retranscribeSelectedMeeting() async {
+        guard var record = selectedMeeting,
+              let audioPath = record.audioFilePath,
+              FileManager.default.fileExists(atPath: audioPath) else {
+            errorBanner = "该会议没有关联的本地音频文件，无法重新转写"
+            return
+        }
+        errorBanner = nil
+        isBusy = true
+        progressValue = 0.05
+        statusMessage = "正在重新离线转写..."
+        defer {
+            isBusy = false
+            progressValue = 0
+        }
+
+        do {
+            let engine = activeTranscriptionEngine()
+            let segs = try await engine.transcribeFile(
+                url: URL(fileURLWithPath: audioPath),
+                source: .importedFile,
+                defaultSpeakerID: "ME",
+                enableDiarization: settings.enableDiarization,
+                localeIdentifier: settings.speechLocaleIdentifier
+            ) { [weak self] prog in
+                Task { @MainActor in
+                    self?.statusMessage = prog.stage
+                    self?.progressValue = prog.fractionCompleted
+                }
+            }
+            record.segments = segs
+            upsertMeetingInMemory(record)
+            try await store?.save(record)
+            if segs.isEmpty {
+                errorBanner = "转写结果为空：请检查该音频文件是否包含人声（非纯静音）。"
+            } else {
+                statusMessage = "重新转写完成（共 \(segs.count) 段）"
+                showToast("已重新转写完成，共 \(segs.count) 段")
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            statusMessage = "重新转写失败"
         }
     }
 

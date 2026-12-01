@@ -8,6 +8,7 @@ public struct RecordedMeetingAudio: Sendable {
     public let systemFileURL: URL?
     public let mixedFileURL: URL
     public let duration: TimeInterval
+    public let micAppearedSilent: Bool
     public let systemAudioAppearedSilent: Bool
 
     public init(
@@ -15,12 +16,14 @@ public struct RecordedMeetingAudio: Sendable {
         systemFileURL: URL?,
         mixedFileURL: URL,
         duration: TimeInterval,
+        micAppearedSilent: Bool = false,
         systemAudioAppearedSilent: Bool
     ) {
         self.micFileURL = micFileURL
         self.systemFileURL = systemFileURL
         self.mixedFileURL = mixedFileURL
         self.duration = duration
+        self.micAppearedSilent = micAppearedSilent
         self.systemAudioAppearedSilent = systemAudioAppearedSilent
     }
 }
@@ -99,8 +102,8 @@ private final class SampleAccumulator: @unchecked Sendable {
 }
 
 /// 纯原生双轨音频采集器：
-/// - 轨道 1（麦克风 / 我）：AVAudioEngine（优先开启 VoiceProcessing 回声消除）
-/// - 轨道 2（系统音频 / 对方）：Core Audio Process Tap（macOS 14.2+，免虚拟声卡）
+/// - 轨道 1（麦克风 / 我）：AVAudioEngine 直接采集原始 PCM 并无状态重采样至 16kHz Float32（不开启 VoiceProcessing，避免与 Process Tap 争抢 HAL Aggregate Device 导致静音）
+/// - 轨道 2（系统音频 / 对方）：Core Audio Process Tap（macOS 14.2+，绑定默认输出设备时钟源，免虚拟声卡）
 public final class AudioCaptureManager: @unchecked Sendable {
     public typealias LevelHandler = @Sendable (AudioLevelSnapshot) -> Void
 
@@ -110,7 +113,6 @@ public final class AudioCaptureManager: @unchecked Sendable {
 
     // Microphone
     private var audioEngine: AVAudioEngine?
-    private var micConverter: AVAudioConverter?
     private let micAccumulator = SampleAccumulator()
 
     // System Audio Process Tap
@@ -125,13 +127,6 @@ public final class AudioCaptureManager: @unchecked Sendable {
     // Level polling timer
     private var levelTimer: DispatchSourceTimer?
     private var levelHandler: LevelHandler?
-
-    private static let targetFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32,
-        sampleRate: AudioFileLoader.targetSampleRate,
-        channels: 1,
-        interleaved: false
-    )!
 
     public init() {}
 
@@ -178,16 +173,17 @@ public final class AudioCaptureManager: @unchecked Sendable {
     }
 
     public func stopRecording(outputDirectory: URL, meetingID: UUID) throws -> RecordedMeetingAudio {
-        stateLock.lock()
-        guard isRecording else {
-            stateLock.unlock()
-            throw AudioCaptureError.notRecording
+        let started: Date = try stateLock.withLock {
+            guard isRecording else {
+                throw AudioCaptureError.notRecording
+            }
+            return startDate ?? Date()
         }
-        let started = startDate ?? Date()
-        stateLock.unlock()
 
         let duration = max(0.1, Date().timeIntervalSince(started))
+        let micPeak = micAccumulator.snapshotRMS().peak
         let systemPeak = systemAccumulator.snapshotRMS().peak
+        let micAppearedSilent = duration >= 1.5 && micPeak < 0.0001
         let systemAppearedSilent = duration >= 3.0 && systemPeak < 0.0001
 
         cleanupAll()
@@ -198,7 +194,11 @@ public final class AudioCaptureManager: @unchecked Sendable {
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
         var micURL: URL?
-        if !micSamples.isEmpty {
+        if !micSamples.isEmpty && !micAppearedSilent {
+            let url = outputDirectory.appendingPathComponent("\(meetingID.uuidString)_mic.wav")
+            try AudioFileLoader.write16kMonoWAV(samples: micSamples, to: url)
+            micURL = url
+        } else if !micSamples.isEmpty {
             let url = outputDirectory.appendingPathComponent("\(meetingID.uuidString)_mic.wav")
             try AudioFileLoader.write16kMonoWAV(samples: micSamples, to: url)
             micURL = url
@@ -223,6 +223,7 @@ public final class AudioCaptureManager: @unchecked Sendable {
             systemFileURL: sysURL,
             mixedFileURL: mixedURL,
             duration: duration,
+            micAppearedSilent: micAppearedSilent,
             systemAudioAppearedSilent: systemAppearedSilent
         )
     }
@@ -238,46 +239,30 @@ public final class AudioCaptureManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Microphone Capture (AVAudioEngine)
+    // MARK: - Microphone Capture (AVAudioEngine — Stateless Direct PCM Extraction)
 
     private func startMicrophoneCapture() throws {
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
 
-        // 优先启用苹果原生回声消除（AEC），失败时自动降级
-        try? inputNode.setVoiceProcessingEnabled(true)
-
+        // 重要：不要启用 setVoiceProcessingEnabled(true)，
+        // 在 macOS 上 VoiceProcessing 会创建私有 VoIP Aggregate Device，
+        // 与 Core Audio Process Tap 争抢 HAL IO 导致音频流全 0 静音。
         let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard let converter = AVAudioConverter(from: inputFormat, to: Self.targetFormat) else {
-            throw AudioLoadError.converterCreationFailed
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw AudioLoadError.unsupportedFormat
         }
-        self.micConverter = converter
 
         let accumulator = self.micAccumulator
-        let targetFormat = Self.targetFormat
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
-            guard buffer.frameLength > 0 else { return }
-            let ratio = targetFormat.sampleRate / buffer.format.sampleRate
-            let outCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                return
-            }
-            var error: NSError?
-            final class OnceFlag: @unchecked Sendable { var consumed = false }
-            let flag = OnceFlag()
-            converter.convert(to: outBuffer, error: &error) { _, outStatus in
-                if flag.consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                flag.consumed = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-            if error == nil, outBuffer.frameLength > 0, let channelData = outBuffer.floatChannelData?[0] {
-                let samples = Array(UnsafeBufferPointer(start: channelData, count: Int(outBuffer.frameLength)))
-                accumulator.append(samples)
-            }
+            let mono = Self.extractMonoFloatSamples(from: buffer)
+            guard !mono.isEmpty else { return }
+            let resampled = Self.linearResample(
+                mono,
+                fromRate: buffer.format.sampleRate,
+                toRate: AudioFileLoader.targetSampleRate
+            )
+            accumulator.append(resampled)
         }
 
         engine.prepare()
@@ -285,15 +270,74 @@ public final class AudioCaptureManager: @unchecked Sendable {
         self.audioEngine = engine
     }
 
+    public static func extractMonoFloatSamples(from buffer: AVAudioPCMBuffer) -> [Float] {
+        let frameCount = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        guard frameCount > 0, channelCount > 0 else { return [] }
+
+        if let floatData = buffer.floatChannelData {
+            if buffer.format.isInterleaved && channelCount > 1 {
+                let ptr = floatData[0]
+                var mono = [Float](repeating: 0, count: frameCount)
+                let inv = 1.0 / Float(channelCount)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    for ch in 0..<channelCount {
+                        sum += ptr[i * channelCount + ch]
+                    }
+                    mono[i] = sum * inv
+                }
+                return mono
+            } else if channelCount == 1 {
+                return Array(UnsafeBufferPointer(start: floatData[0], count: frameCount))
+            } else {
+                var mono = [Float](repeating: 0, count: frameCount)
+                let inv = 1.0 / Float(channelCount)
+                for ch in 0..<channelCount {
+                    let chPtr = floatData[ch]
+                    for i in 0..<frameCount {
+                        mono[i] += chPtr[i] * inv
+                    }
+                }
+                return mono
+            }
+        }
+
+        if let int16Data = buffer.int16ChannelData {
+            let scale: Float = 1.0 / Float(Int16.max)
+            var mono = [Float](repeating: 0, count: frameCount)
+            let inv = scale / Float(channelCount)
+            for ch in 0..<channelCount {
+                let chPtr = int16Data[ch]
+                for i in 0..<frameCount {
+                    mono[i] += Float(chPtr[i]) * inv
+                }
+            }
+            return mono
+        }
+
+        if let int32Data = buffer.int32ChannelData {
+            let scale: Float = 1.0 / Float(Int32.max)
+            var mono = [Float](repeating: 0, count: frameCount)
+            let inv = scale / Float(channelCount)
+            for ch in 0..<channelCount {
+                let chPtr = int32Data[ch]
+                for i in 0..<frameCount {
+                    mono[i] += Float(chPtr[i]) * inv
+                }
+            }
+            return mono
+        }
+
+        return []
+    }
+
     // MARK: - System Audio Capture (Core Audio Process Tap)
 
     private func startSystemAudioProcessTap() throws {
-        let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        let tapDescription = CATapDescription(monoGlobalTapButExcludeProcesses: [])
         tapDescription.name = "MeetingAgent System Audio Tap"
         tapDescription.uuid = UUID()
-        tapDescription.isMono = true
-        tapDescription.isExclusive = true
-        tapDescription.isMixdown = true
         tapDescription.isPrivate = true
         tapDescription.muteBehavior = .unmuted
 
@@ -322,7 +366,7 @@ public final class AudioCaptureManager: @unchecked Sendable {
         }
 
         let aggregateUID = "com.meetingagent.tap.aggregate.\(UUID().uuidString)"
-        let aggregateDict: [String: Any] = [
+        var aggregateDict: [String: Any] = [
             kAudioAggregateDeviceNameKey as String: "MeetingAgent System Tap Aggregate",
             kAudioAggregateDeviceUIDKey as String: aggregateUID,
             kAudioAggregateDeviceIsPrivateKey as String: true,
@@ -335,6 +379,14 @@ public final class AudioCaptureManager: @unchecked Sendable {
                 ]
             ]
         ]
+
+        // 绑定默认输出设备作为 Aggregate Device 的主时钟源，保证 IO 回调稳定触发
+        if let outputUID = Self.defaultOutputDeviceUID() {
+            aggregateDict[kAudioAggregateDeviceMainSubDeviceKey as String] = outputUID
+            aggregateDict[kAudioAggregateDeviceSubDeviceListKey as String] = [
+                [kAudioSubDeviceUIDKey as String: outputUID]
+            ]
+        }
 
         var createdAggregateID = AudioObjectID(kAudioObjectUnknown)
         let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDict as CFDictionary, &createdAggregateID)
@@ -360,16 +412,17 @@ public final class AudioCaptureManager: @unchecked Sendable {
             let raw = UnsafeBufferPointer(start: ptr, count: floatCount)
 
             let mono: [Float]
-            if channels > 1 && first.mNumberChannels > 1 {
-                let frameCount = floatCount / Int(first.mNumberChannels)
-                let ch = Int(first.mNumberChannels)
+            let actualChannels = max(1, Int(first.mNumberChannels))
+            if actualChannels > 1 && channels > 1 {
+                let frameCount = floatCount / actualChannels
                 var downmixed = [Float](repeating: 0, count: frameCount)
+                let inv = 1.0 / Float(actualChannels)
                 for i in 0..<frameCount {
                     var sum: Float = 0
-                    for c in 0..<ch {
-                        sum += raw[i * ch + c]
+                    for c in 0..<actualChannels {
+                        sum += raw[i * actualChannels + c]
                     }
-                    downmixed[i] = sum / Float(ch)
+                    downmixed[i] = sum * inv
                 }
                 mono = downmixed
             } else {
@@ -389,6 +442,39 @@ public final class AudioCaptureManager: @unchecked Sendable {
         guard startStatus == noErr else {
             throw AudioCaptureError.ioProcFailed(startStatus)
         }
+    }
+
+    private static func defaultOutputDeviceUID() -> String? {
+        var deviceID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        ) == noErr, deviceID != AudioObjectID(kAudioObjectUnknown) else {
+            return nil
+        }
+
+        var uid: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var uidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &uid) == noErr,
+              let cfUID = uid?.takeUnretainedValue() else {
+            return nil
+        }
+        return cfUID as String
     }
 
     private func stopSystemAudioProcessTap() {
@@ -426,8 +512,8 @@ public final class AudioCaptureManager: @unchecked Sendable {
             let sys = self.systemAccumulator.snapshotRMS()
             let silentWarning = elapsed >= 4.0 && sys.peak < 0.0001
             handler(AudioLevelSnapshot(
-                micLevel: min(1.0, mic.latest * 4.0),
-                systemLevel: min(1.0, sys.latest * 4.0),
+                micLevel: min(1.0, mic.latest * 6.0),
+                systemLevel: min(1.0, sys.latest * 6.0),
                 elapsedSeconds: elapsed,
                 systemSilenceWarning: silentWarning
             ))
@@ -445,7 +531,6 @@ public final class AudioCaptureManager: @unchecked Sendable {
             engine.stop()
             audioEngine = nil
         }
-        micConverter = nil
 
         stopSystemAudioProcessTap()
 

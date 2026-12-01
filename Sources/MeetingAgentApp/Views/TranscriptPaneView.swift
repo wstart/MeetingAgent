@@ -23,6 +23,17 @@ struct TranscriptPaneView: View {
                     Label(record.createdAt.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
                     Label(TranscriptSegment.formatTime(record.duration), systemImage: "clock")
                     Label("\(record.segments.count) 段", systemImage: "text.bubble")
+                    Spacer()
+                    if record.audioFilePath != nil {
+                        Button {
+                            Task { await viewModel.retranscribeSelectedMeeting() }
+                        } label: {
+                            Label("重新转写", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(viewModel.isBusy || viewModel.isRecording)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
