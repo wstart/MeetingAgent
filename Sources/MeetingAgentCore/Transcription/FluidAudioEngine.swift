@@ -142,6 +142,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
             onStatus?("检测到 aria2c，正在通过 hfd (\(endpoint)) 8 线程下载 SenseVoiceSmall...")
             try await Self.runHFDDownload(
                 repoID: "FluidInference/sensevoice-small-coreml",
+                excludePatterns: ["*fp32*", "*int8*"],
                 modelsRoot: modelsRoot,
                 hfEndpoint: endpoint,
                 aria2Path: aria2Path,
@@ -151,6 +152,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
                 onStatus?("正在通过 hfd (\(endpoint)) 8 线程下载说话人分离模型...")
                 try await Self.runHFDDownload(
                     repoID: "FluidInference/speaker-diarization-coreml",
+                    excludePatterns: [],
                     modelsRoot: modelsRoot,
                     hfEndpoint: endpoint,
                     aria2Path: aria2Path,
@@ -302,6 +304,7 @@ public actor FluidAudioEngine: TranscriptionEngine {
 
     private static func runHFDDownload(
         repoID: String,
+        excludePatterns: [String] = [],
         modelsRoot: URL,
         hfEndpoint: String,
         aria2Path: String,
@@ -318,11 +321,17 @@ public actor FluidAudioEngine: TranscriptionEngine {
         }
 
         let ariaDir = URL(fileURLWithPath: aria2Path).deletingLastPathComponent().path
+        var args = [hfdScript.path, repoID]
+        for pattern in excludePatterns {
+            args.append(contentsOf: ["--exclude", pattern])
+        }
+        args.append(contentsOf: ["-x", "8"])
+        let finalArgs = args
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-                proc.arguments = [hfdScript.path, repoID, "-x", "8"]
+                proc.arguments = finalArgs
                 proc.currentDirectoryURL = modelsRoot
 
                 var env = ProcessInfo.processInfo.environment

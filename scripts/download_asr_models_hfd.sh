@@ -25,8 +25,8 @@ fi
 
 cd "$MODELS_DIR"
 
-echo "[1/2] 高速下载 SenseVoiceSmall (CoreML ANE 转写模型)..."
-bash "$HFD_SCRIPT" FluidInference/sensevoice-small-coreml -x "$CONNECTIONS"
+echo "[1/2] 高速下载 SenseVoiceSmall (FP16 CoreML ANE 转写模型，约 472MB)..."
+bash "$HFD_SCRIPT" FluidInference/sensevoice-small-coreml --exclude "*fp32*" --exclude "*int8*" -x "$CONNECTIONS"
 
 echo "[2/2] 高速下载 Speaker Diarization (CoreML ANE 说话人分离模型)..."
 bash "$HFD_SCRIPT" FluidInference/speaker-diarization-coreml -x "$CONNECTIONS"
