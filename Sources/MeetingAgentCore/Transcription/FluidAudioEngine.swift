@@ -3,18 +3,35 @@ import Foundation
 
 public enum FluidAudioEngineError: Error, LocalizedError {
     case emptyAudio
+    case hfdDownloadFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case .emptyAudio: return "音频中未检测到有效人声采样"
+        case .hfdDownloadFailed(let detail): return "高速下载语音模型失败：\(detail)"
         }
     }
 }
 
-/// 基于 FluidAudio（CoreML + Apple Neural Engine）的纯原生离线转写与说话人分离引擎：
-/// - ASR：SenseVoiceSmall (FP16 on ANE)，中文与中英混杂准确率高、低功耗不发热
-/// - 分段：基于短时 RMS 能量自动在静音谷值处切分为 ≤22s 语音段，保留精确时间轴
-/// - Diarization：OfflineDiarizerManager (Pyannote + WeSpeaker CoreML on ANE)
+public struct FluidAudioModelStatus: Sendable, Equatable {
+    public let senseVoiceReady: Bool
+    public let diarizerReady: Bool
+    public let senseVoicePath: String
+    public let diarizerPath: String
+
+    public init(
+        senseVoiceReady: Bool,
+        diarizerReady: Bool,
+        senseVoicePath: String,
+        diarizerPath: String
+    ) {
+        self.senseVoiceReady = senseVoiceReady
+        self.diarizerReady = diarizerReady
+        self.senseVoicePath = senseVoicePath
+        self.diarizerPath = diarizerPath
+    }
+}
+
 private final class SendableDiarizerBox: @unchecked Sendable {
     let manager: OfflineDiarizerManager
     init(_ manager: OfflineDiarizerManager) {
@@ -22,19 +39,140 @@ private final class SendableDiarizerBox: @unchecked Sendable {
     }
 }
 
+/// 基于 FluidAudio（CoreML + Apple Neural Engine）的纯原生离线转写与说话人分离引擎：
+/// - 优先直接从本机 `~/Library/Application Support/FluidAudio/Models/`（或用户自定义目录）零联网加载
+/// - 支持通过 `hfd` (`hf-mirror.com` + `aria2c` 多线程) 或镜像源一键高速拉取离线权重
+/// - ASR：SenseVoiceSmall (FP16 on ANE)，中文与中英混杂准确率高、低功耗不发热
+/// - 分段：基于短时 RMS 能量自动在静音谷值处切分为 ≤22s 语音段，保留精确时间轴
+/// - Diarization：OfflineDiarizerManager (Pyannote + WeSpeaker CoreML on ANE)
 public actor FluidAudioEngine: TranscriptionEngine {
     public nonisolated let displayName = "FluidAudio (SenseVoice ANE + 说话人分离)"
 
     private var senseVoice: SenseVoiceManager?
     private var diarizerBox: SendableDiarizerBox?
+    private var customSenseVoicePath: String = ""
+    private var customDiarizerPath: String = ""
 
     public init() {}
 
-    public func configureRegistry(baseURL: String) {
-        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func defaultModelsRootDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    public static func defaultSenseVoiceDirectory() -> URL {
+        defaultModelsRootDirectory().appendingPathComponent("sensevoice-small-coreml", isDirectory: true)
+    }
+
+    public static func defaultDiarizerDirectory() -> URL {
+        defaultModelsRootDirectory().appendingPathComponent("speaker-diarization-coreml", isDirectory: true)
+    }
+
+    public static func inspectModelStatus(
+        customSenseVoiceDirectory: String = "",
+        customDiarizerDirectory: String = ""
+    ) -> FluidAudioModelStatus {
+        let svURL = resolveDirectory(custom: customSenseVoiceDirectory, fallback: defaultSenseVoiceDirectory())
+        let dzURL = resolveDirectory(custom: customDiarizerDirectory, fallback: defaultDiarizerDirectory())
+        let svReady = SenseVoiceModels.modelsExist(at: svURL, precision: .fp16)
+        let dzReady = hasOfflineDiarizerArtifacts(at: dzURL)
+        return FluidAudioModelStatus(
+            senseVoiceReady: svReady,
+            diarizerReady: dzReady,
+            senseVoicePath: svURL.path,
+            diarizerPath: dzURL.path
+        )
+    }
+
+    private static func resolveDirectory(custom: String, fallback: URL) -> URL {
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded, isDirectory: true)
+    }
+
+    private static func hasOfflineDiarizerArtifacts(at directory: URL) -> Bool {
+        let fm = FileManager.default
+        let candidates = [
+            directory.appendingPathComponent("plda-parameters.json"),
+            directory.appendingPathComponent("speaker-diarization-coreml/plda-parameters.json"),
+            directory.appendingPathComponent("Segmentation.mlmodelc"),
+            directory.appendingPathComponent("FBank.mlmodelc")
+        ]
+        return candidates.contains { fm.fileExists(atPath: $0.path) }
+    }
+
+    public func configure(
+        registryBaseURL: String,
+        customSenseVoiceDirectory: String = "",
+        customDiarizerDirectory: String = ""
+    ) {
+        let trimmed = registryBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             ModelRegistry.baseURL = trimmed
         }
+        if customSenseVoicePath != customSenseVoiceDirectory {
+            customSenseVoicePath = customSenseVoiceDirectory
+            senseVoice = nil
+        }
+        if customDiarizerPath != customDiarizerDirectory {
+            customDiarizerPath = customDiarizerDirectory
+            diarizerBox = nil
+        }
+    }
+
+    /// 优先调用本机 `aria2c` + `hfd.sh`（走 `hf-mirror.com` 8 线程极速拉取），无 `aria2c` 时回退到 FluidAudio 内置镜像下载
+    public func downloadModels(
+        registryBaseURL: String,
+        includeDiarizer: Bool = true,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> FluidAudioModelStatus {
+        let endpoint = registryBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "https://hf-mirror.com"
+            : registryBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        ModelRegistry.baseURL = endpoint
+
+        let modelsRoot = Self.defaultModelsRootDirectory()
+        try FileManager.default.createDirectory(at: modelsRoot, withIntermediateDirectories: true)
+
+        if let aria2Path = Self.findAria2Binary() {
+            onStatus?("检测到 aria2c，正在通过 hfd (\(endpoint)) 8 线程下载 SenseVoiceSmall...")
+            try await Self.runHFDDownload(
+                repoID: "FluidInference/sensevoice-small-coreml",
+                modelsRoot: modelsRoot,
+                hfEndpoint: endpoint,
+                aria2Path: aria2Path,
+                onStatus: onStatus
+            )
+            if includeDiarizer {
+                onStatus?("正在通过 hfd (\(endpoint)) 8 线程下载说话人分离模型...")
+                try await Self.runHFDDownload(
+                    repoID: "FluidInference/speaker-diarization-coreml",
+                    modelsRoot: modelsRoot,
+                    hfEndpoint: endpoint,
+                    aria2Path: aria2Path,
+                    onStatus: onStatus
+                )
+            }
+        } else {
+            onStatus?("正在通过镜像源 (\(endpoint)) 下载 SenseVoiceSmall 模型...")
+            _ = try await SenseVoiceModels.download(precision: .fp16)
+            if includeDiarizer {
+                onStatus?("正在通过镜像源 (\(endpoint)) 下载说话人分离模型...")
+                let manager = OfflineDiarizerManager()
+                try await manager.prepareModels()
+            }
+        }
+
+        senseVoice = nil
+        diarizerBox = nil
+        return Self.inspectModelStatus(
+            customSenseVoiceDirectory: customSenseVoicePath,
+            customDiarizerDirectory: customDiarizerPath
+        )
     }
 
     public func transcribeFile(
@@ -51,10 +189,20 @@ public actor FluidAudioEngine: TranscriptionEngine {
             throw FluidAudioEngineError.emptyAudio
         }
 
-        // 1. 加载或复用 SenseVoiceSmall CoreML 模型
+        // 1. 优先从本机目录直接零联网加载 SenseVoiceSmall CoreML 模型
         if senseVoice == nil {
-            onProgress?(TranscriptionProgress(stage: "加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: 0.15))
-            senseVoice = try await SenseVoiceManager.load(precision: .fp16)
+            let localDir = Self.resolveDirectory(
+                custom: customSenseVoicePath,
+                fallback: Self.defaultSenseVoiceDirectory()
+            )
+            if SenseVoiceModels.modelsExist(at: localDir, precision: .fp16) {
+                onProgress?(TranscriptionProgress(stage: "从本地离线加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: 0.15))
+                let loaded = try SenseVoiceModels.load(from: localDir, precision: .fp16)
+                senseVoice = SenseVoiceManager(models: loaded)
+            } else {
+                onProgress?(TranscriptionProgress(stage: "首次下载并加载 SenseVoice CoreML 模型 (ANE)...", fractionCompleted: 0.15))
+                senseVoice = try await SenseVoiceManager.load(precision: .fp16)
+            }
         }
         guard let manager = senseVoice else {
             throw FluidAudioEngineError.emptyAudio
@@ -126,7 +274,10 @@ public actor FluidAudioEngine: TranscriptionEngine {
             box = existing
         } else {
             let created = OfflineDiarizerManager()
-            try await created.prepareModels()
+            let dir = customDiarizerPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : Self.resolveDirectory(custom: customDiarizerPath, fallback: Self.defaultDiarizerDirectory())
+            try await created.prepareModels(directory: dir)
             let wrapped = SendableDiarizerBox(created)
             self.diarizerBox = wrapped
             box = wrapped
@@ -139,6 +290,66 @@ public actor FluidAudioEngine: TranscriptionEngine {
                 startTime: TimeInterval(seg.startTimeSeconds),
                 endTime: TimeInterval(seg.endTimeSeconds)
             )
+        }
+    }
+
+    // MARK: - HFD (hf-mirror + aria2c) Helper
+
+    private static func findAria2Binary() -> String? {
+        let candidates = ["/opt/homebrew/bin/aria2c", "/usr/local/bin/aria2c", "/usr/bin/aria2c"]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func runHFDDownload(
+        repoID: String,
+        modelsRoot: URL,
+        hfEndpoint: String,
+        aria2Path: String,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws {
+        let hfdScript = modelsRoot.appendingPathComponent("hfd.sh")
+        if !FileManager.default.isExecutableFile(atPath: hfdScript.path) {
+            guard let url = URL(string: "\(hfEndpoint)/hfd/hfd.sh") else {
+                throw FluidAudioEngineError.hfdDownloadFailed("无效镜像地址 \(hfEndpoint)")
+            }
+            let (data, _) = try await URLSession.shared.data(from: url)
+            try data.write(to: hfdScript, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hfdScript.path)
+        }
+
+        let ariaDir = URL(fileURLWithPath: aria2Path).deletingLastPathComponent().path
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+                proc.arguments = [hfdScript.path, repoID, "-x", "8"]
+                proc.currentDirectoryURL = modelsRoot
+
+                var env = ProcessInfo.processInfo.environment
+                env["HF_ENDPOINT"] = hfEndpoint
+                let existingPath = env["PATH"] ?? "/usr/bin:/bin"
+                env["PATH"] = "\(ariaDir):/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+                proc.environment = env
+
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = pipe
+
+                do {
+                    try proc.run()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0 {
+                        onStatus?("已完成下载：\(repoID)")
+                        continuation.resume()
+                    } else {
+                        let tail = String(data: data.suffix(500), encoding: .utf8) ?? "exit code \(proc.terminationStatus)"
+                        continuation.resume(throwing: FluidAudioEngineError.hfdDownloadFailed(tail))
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 

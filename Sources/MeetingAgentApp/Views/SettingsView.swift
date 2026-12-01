@@ -31,9 +31,57 @@ struct SettingsView: View {
                     viewModel.saveSettings()
                 }
 
-                TextField("语音模型镜像源 URL (FluidAudio)", text: $viewModel.settings.fluidAudioRegistryURL)
+                TextField("语音模型镜像源 URL (hfd / hf-mirror)", text: $viewModel.settings.fluidAudioRegistryURL)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { viewModel.saveSettings() }
+
+                if viewModel.settings.transcriptionBackend == .fluidAudio {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 12) {
+                            Label(
+                                viewModel.fluidAudioStatus.senseVoiceReady ? "SenseVoice 转写模型：已就绪" : "SenseVoice 转写模型：未下载",
+                                systemImage: viewModel.fluidAudioStatus.senseVoiceReady ? "checkmark.circle.fill" : "exclamationmark.circle"
+                            )
+                            .foregroundStyle(viewModel.fluidAudioStatus.senseVoiceReady ? .green : .orange)
+                            .font(.caption)
+
+                            Label(
+                                viewModel.fluidAudioStatus.diarizerReady ? "说话人分离：已就绪" : "说话人分离：未下载",
+                                systemImage: viewModel.fluidAudioStatus.diarizerReady ? "checkmark.circle.fill" : "exclamationmark.circle"
+                            )
+                            .foregroundStyle(viewModel.fluidAudioStatus.diarizerReady ? .green : .secondary)
+                            .font(.caption)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                viewModel.downloadFluidAudioModelsViaHFD()
+                            } label: {
+                                Label(
+                                    viewModel.isDownloadingASRModel ? "hfd 高速下载中..." : "一键高速下载语音模型 (hfd)",
+                                    systemImage: "arrow.down.circle.fill"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isDownloadingASRModel)
+
+                            Button("指定本地目录...") {
+                                viewModel.chooseCustomSenseVoiceDirectory()
+                            }
+
+                            Button("刷新状态") {
+                                viewModel.refreshFluidAudioStatus()
+                            }
+                        }
+
+                        if !viewModel.asrDownloadStatus.isEmpty {
+                            Text(viewModel.asrDownloadStatus)
+                                .font(.caption)
+                                .foregroundStyle(viewModel.asrDownloadStatus.hasPrefix("下载失败") ? .red : .secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
             }
 
             Section("离线大模型 Agent（ModelScope 下载）") {

@@ -38,6 +38,11 @@ final class AppViewModel: ObservableObject {
     @Published var modelDownloadProgress: Double = 0
     @Published var modelDownloadStatus: String = ""
 
+    // FluidAudio ASR Model State (hfd / hf-mirror)
+    @Published var fluidAudioStatus: FluidAudioModelStatus = FluidAudioEngine.inspectModelStatus()
+    @Published var isDownloadingASRModel: Bool = false
+    @Published var asrDownloadStatus: String = ""
+
     private let captureManager = AudioCaptureManager()
     private let appleSpeechEngine = AppleSpeechEngine()
     private let fluidAudioEngine = FluidAudioEngine()
@@ -52,8 +57,14 @@ final class AppViewModel: ObservableObject {
 
     init() {
         bootstrapStore()
+        fluidAudioStatus = FluidAudioEngine.inspectModelStatus(
+            customSenseVoiceDirectory: settings.customSenseVoiceDirectory
+        )
         Task {
-            await fluidAudioEngine.configureRegistry(baseURL: settings.fluidAudioRegistryURL)
+            await fluidAudioEngine.configure(
+                registryBaseURL: settings.fluidAudioRegistryURL,
+                customSenseVoiceDirectory: settings.customSenseVoiceDirectory
+            )
         }
     }
 
@@ -100,8 +111,12 @@ final class AppViewModel: ObservableObject {
 
     func saveSettings() {
         SettingsStorage.save(settings)
+        refreshFluidAudioStatus()
         Task {
-            await fluidAudioEngine.configureRegistry(baseURL: settings.fluidAudioRegistryURL)
+            await fluidAudioEngine.configure(
+                registryBaseURL: settings.fluidAudioRegistryURL,
+                customSenseVoiceDirectory: settings.customSenseVoiceDirectory
+            )
         }
         // 若 MLX 模型路径或 ModelScope 源改变，重置缓存的容器以便下次重新加载
         if let current = mlxLLMEngine,
@@ -110,6 +125,54 @@ final class AppViewModel: ObservableObject {
             mlxLLMEngine = nil
         }
         showToast("设置已保存")
+    }
+
+    func refreshFluidAudioStatus() {
+        fluidAudioStatus = FluidAudioEngine.inspectModelStatus(
+            customSenseVoiceDirectory: settings.customSenseVoiceDirectory
+        )
+    }
+
+    func chooseCustomSenseVoiceDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 SenseVoiceSmall CoreML 模型目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.customSenseVoiceDirectory = url.path
+            saveSettings()
+        }
+    }
+
+    func downloadFluidAudioModelsViaHFD() {
+        guard !isDownloadingASRModel else { return }
+        isDownloadingASRModel = true
+        asrDownloadStatus = "准备通过 hfd (\(settings.fluidAudioRegistryURL)) 高速下载语音模型..."
+        errorBanner = nil
+
+        let endpoint = settings.fluidAudioRegistryURL
+        let includeDiarizer = settings.enableDiarization
+        Task {
+            do {
+                let status = try await fluidAudioEngine.downloadModels(
+                    registryBaseURL: endpoint,
+                    includeDiarizer: includeDiarizer
+                ) { [weak self] msg in
+                    Task { @MainActor in
+                        self?.asrDownloadStatus = msg
+                    }
+                }
+                self.isDownloadingASRModel = false
+                self.fluidAudioStatus = status
+                self.asrDownloadStatus = "语音转写模型已下载完成，现已支持 100% 离线转写"
+                self.showToast("语音转写模型已就绪")
+            } catch {
+                self.isDownloadingASRModel = false
+                self.asrDownloadStatus = "下载失败：\(error.localizedDescription)"
+                self.errorBanner = error.localizedDescription
+            }
+        }
     }
 
     func downloadCurrentModelFromModelScope() {

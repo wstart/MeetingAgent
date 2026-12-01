@@ -47,6 +47,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var llmBackend: LLMBackendKind
     public var modelScopeBaseURL: String
     public var fluidAudioRegistryURL: String
+    public var customSenseVoiceDirectory: String
     public var mlxModelIDOrPath: String
     public var defaultExportDirectory: String
     public var markdownTemplate: MarkdownTemplateStyle
@@ -62,6 +63,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         llmBackend: LLMBackendKind = .mlxLocal,
         modelScopeBaseURL: String = "https://modelscope.cn",
         fluidAudioRegistryURL: String = "https://hf-mirror.com",
+        customSenseVoiceDirectory: String = "",
         mlxModelIDOrPath: String = "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit",
         defaultExportDirectory: String = AppSettings.defaultMeetingsDirectory().path,
         markdownTemplate: MarkdownTemplateStyle = .standard,
@@ -76,6 +78,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.llmBackend = llmBackend
         self.modelScopeBaseURL = modelScopeBaseURL
         self.fluidAudioRegistryURL = fluidAudioRegistryURL
+        self.customSenseVoiceDirectory = customSenseVoiceDirectory
         self.mlxModelIDOrPath = mlxModelIDOrPath
         self.defaultExportDirectory = defaultExportDirectory
         self.markdownTemplate = markdownTemplate
@@ -93,7 +96,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case transcriptionBackend, enableDiarization, speechLocaleIdentifier
-        case llmBackend, modelScopeBaseURL, fluidAudioRegistryURL, mlxModelIDOrPath
+        case llmBackend, modelScopeBaseURL, fluidAudioRegistryURL, customSenseVoiceDirectory, mlxModelIDOrPath
         case defaultExportDirectory, markdownTemplate
         case includeCollapsedTranscriptInMarkdown, includeObsidianWikiLinks
         case autoExportMarkdownAfterMinutes, copyAudioAlongsideMarkdown
@@ -107,6 +110,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         llmBackend = try c.decodeIfPresent(LLMBackendKind.self, forKey: .llmBackend) ?? .mlxLocal
         modelScopeBaseURL = try c.decodeIfPresent(String.self, forKey: .modelScopeBaseURL) ?? "https://modelscope.cn"
         fluidAudioRegistryURL = try c.decodeIfPresent(String.self, forKey: .fluidAudioRegistryURL) ?? "https://hf-mirror.com"
+        customSenseVoiceDirectory = try c.decodeIfPresent(String.self, forKey: .customSenseVoiceDirectory) ?? ""
         mlxModelIDOrPath = try c.decodeIfPresent(String.self, forKey: .mlxModelIDOrPath) ?? "https://modelscope.cn/models/Qwen/Qwen3-8B-MLX-4bit"
         defaultExportDirectory = try c.decodeIfPresent(String.self, forKey: .defaultExportDirectory) ?? AppSettings.defaultMeetingsDirectory().path
         markdownTemplate = try c.decodeIfPresent(MarkdownTemplateStyle.self, forKey: .markdownTemplate) ?? .standard
