@@ -49,6 +49,7 @@ struct MinutesAgentPaneView: View {
                 agentChatView
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             resetTransientStateForRecord()
         }
@@ -127,9 +128,9 @@ struct MinutesAgentPaneView: View {
                     }
                 } else {
                     ContentUnavailableView(
-                        "尚未生成离线纪要",
+                        "尚未生成会议纪要",
                         systemImage: "sparkles",
-                        description: Text("点击右上角「生成纪要」(⌘G)，由本地模型自动提炼结论、决策与行动项，并生成标准 Markdown。")
+                        description: Text("点击右上角「生成纪要」(⌘G)，由本地或 API 大模型自动提炼结论、决策与行动项，并生成标准 Markdown。")
                     )
                     .padding(.top, 40)
 
@@ -140,6 +141,8 @@ struct MinutesAgentPaneView: View {
             }
             .padding(14)
         }
+        .contentMargins(.top, 0, for: .scrollContent)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func summaryCard(_ minutes: MeetingMinutes) -> some View {
@@ -655,6 +658,7 @@ struct MinutesAgentPaneView: View {
                 markdownSourceEditor(rendered: rendered)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             if !isMarkdownDraftDirty {
                 markdownSourceDraft = rendered
@@ -767,6 +771,8 @@ struct MinutesAgentPaneView: View {
                 }
                 .padding(14)
             }
+            .contentMargins(.top, 0, for: .scrollContent)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             let pendingCount = record.toolProposals.filter { $0.status == .pending }.count
             if pendingCount > 0 {
@@ -827,6 +833,7 @@ struct MinutesAgentPaneView: View {
             }
             .padding(12)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private func quickPromptChip(_ text: String) -> some View {
@@ -935,6 +942,8 @@ private struct FormattedMarkdownDocumentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
         }
+        .contentMargins(.top, 0, for: .scrollContent)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
     }
 

@@ -35,6 +35,9 @@ final class AppViewModel: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var settings: AppSettings = SettingsStorage.load()
     @Published var discoveredMLXModels: [LocalMLXModelCandidate] = AppSettings.discoverLocalMLXModels()
+    @Published var discoveredAPIModels: [String] = []
+    @Published var isTestingAPIConnection: Bool = false
+    @Published var apiConnectionStatus: String = ""
     @Published var inspectorTab: InspectorPaneTab = .minutes
 
     // Recording State
@@ -242,6 +245,62 @@ final class AppViewModel: ObservableObject {
 
     func refreshLocalMLXModels() {
         discoveredMLXModels = AppSettings.discoverLocalMLXModels()
+    }
+
+    func fetchAPIModels() {
+        let baseURL = settings.apiBaseURL
+        let apiKey = settings.apiKey
+        apiConnectionStatus = "正在从服务端拉取模型列表..."
+        Task {
+            do {
+                let models = try await CompatibleAPILLMEngine.fetchAvailableModels(
+                    baseURL: baseURL,
+                    apiKey: apiKey
+                )
+                self.discoveredAPIModels = models
+                if self.settings.apiModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let first = models.first {
+                    self.settings.apiModelName = first
+                    SettingsStorage.save(self.settings)
+                }
+                if models.isEmpty {
+                    self.apiConnectionStatus = "接口已响应，但未返回模型列表（请手动填写模型名）"
+                } else {
+                    self.apiConnectionStatus = "已发现 \(models.count) 个可用模型：\(models.joined(separator: ", "))"
+                    self.showToast("已拉取 \(models.count) 个模型")
+                }
+            } catch {
+                self.apiConnectionStatus = "拉取模型失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func testAPIConnection() {
+        guard !isTestingAPIConnection else { return }
+        SettingsStorage.save(settings)
+        isTestingAPIConnection = true
+        apiConnectionStatus = "正在测试 API 连通性..."
+
+        let style: APIProtocolStyle = settings.llmBackend == .anthropicCompatible
+            ? .anthropicCompatible
+            : .openAICompatible
+        let engine = CompatibleAPILLMEngine(
+            style: style,
+            baseURL: settings.apiBaseURL,
+            apiKey: settings.apiKey,
+            modelName: settings.apiModelName
+        )
+
+        Task {
+            defer { self.isTestingAPIConnection = false }
+            do {
+                let msg = try await engine.testConnection()
+                self.apiConnectionStatus = msg
+                self.showToast("API 连通测试通过")
+            } catch {
+                self.apiConnectionStatus = "测试失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     func chooseDefaultExportDirectory() {
@@ -1411,6 +1470,20 @@ final class AppViewModel: ObservableObject {
 
     private func activeLLMEngine() -> any LLMEngine {
         switch settings.llmBackend {
+        case .anthropicCompatible:
+            return CompatibleAPILLMEngine(
+                style: .anthropicCompatible,
+                baseURL: settings.apiBaseURL,
+                apiKey: settings.apiKey,
+                modelName: settings.apiModelName
+            )
+        case .openAICompatible:
+            return CompatibleAPILLMEngine(
+                style: .openAICompatible,
+                baseURL: settings.apiBaseURL,
+                apiKey: settings.apiKey,
+                modelName: settings.apiModelName
+            )
         case .appleFoundation:
             return appleLLMEngine
         case .mlxLocal:

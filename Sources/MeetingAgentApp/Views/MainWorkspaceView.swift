@@ -31,12 +31,12 @@ struct MainWorkspaceView: View {
         HSplitView {
             if showSidebar {
                 sidebar
-                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 480)
+                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 480, maxHeight: .infinity, alignment: .top)
                     .layoutPriority(1)
             }
 
             detailContent
-                .frame(minWidth: 740, maxWidth: .infinity)
+                .frame(minWidth: 740, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -132,7 +132,7 @@ struct MainWorkspaceView: View {
                 }
                 .padding(12)
             }
-            .frame(width: 660, height: 560)
+            .frame(width: 680, height: 600)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleFileDrop(providers: providers)
@@ -287,6 +287,7 @@ struct MainWorkspaceView: View {
                     }
                     Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(selection: $viewModel.selectedMeetingID) {
                     ForEach(viewModel.filteredMeetings) { meeting in
@@ -359,6 +360,8 @@ struct MainWorkspaceView: View {
                     }
                 }
                 .listStyle(.inset)
+                .contentMargins(.top, 4, for: .scrollContent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
@@ -392,6 +395,7 @@ struct MainWorkspaceView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -407,18 +411,21 @@ struct MainWorkspaceView: View {
             if let record = viewModel.selectedMeeting {
                 HSplitView {
                     TranscriptPaneView(record: record)
-                        .frame(minWidth: 330, idealWidth: 410)
+                        .frame(minWidth: 330, idealWidth: 410, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     MinutesAgentPaneView(record: record)
-                        .frame(minWidth: 410)
+                        .frame(minWidth: 410, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
                 ContentUnavailableView(
                     "选择或开始一场会议",
                     systemImage: "mic.badge.plus",
-                    description: Text("支持直接拖入本地音频文件 · 纯原生 Swift 离线语音转写、本地大模型纪要生成与 Markdown 导出。")
+                    description: Text("支持直接拖入本地音频文件 · 纯原生 Swift 离线语音转写、本地/云端大模型纪要生成与 Markdown 导出。")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: - Enhanced Recording & Task Status Bar

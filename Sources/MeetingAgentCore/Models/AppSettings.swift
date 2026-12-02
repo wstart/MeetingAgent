@@ -15,6 +15,8 @@ public enum TranscriptionBackendKind: String, Codable, Sendable, CaseIterable, I
 }
 
 public enum LLMBackendKind: String, Codable, Sendable, CaseIterable, Identifiable {
+    case anthropicCompatible = "anthropic_api"
+    case openAICompatible = "openai_api"
     case mlxLocal = "mlx_local"
     case appleFoundation = "apple_foundation"
 
@@ -22,9 +24,15 @@ public enum LLMBackendKind: String, Codable, Sendable, CaseIterable, Identifiabl
 
     public var displayName: String {
         switch self {
-        case .mlxLocal: return "MLX 本地大模型 (长上下文 + Tool Calling)"
+        case .anthropicCompatible: return "Claude Code / Anthropic 兼容 API (本地 1234 / 云端)"
+        case .openAICompatible: return "OpenAI 兼容 API (本地 1234/v1 / 云端通用)"
+        case .mlxLocal: return "内置 MLX 本地权重引擎"
         case .appleFoundation: return "Apple FoundationModels (系统内置 3B)"
         }
+    }
+
+    public var isAPIBased: Bool {
+        self == .anthropicCompatible || self == .openAICompatible
     }
 }
 
@@ -45,6 +53,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var enableDiarization: Bool
     public var speechLocaleIdentifier: String
     public var llmBackend: LLMBackendKind
+    public var apiBaseURL: String
+    public var apiKey: String
+    public var apiModelName: String
+    public var didMigrateToAPIBackendV1: Bool
     public var modelScopeBaseURL: String
     public var fluidAudioRegistryURL: String
     public var customSenseVoiceDirectory: String
@@ -56,11 +68,30 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var autoExportMarkdownAfterMinutes: Bool
     public var copyAudioAlongsideMarkdown: Bool
 
+    public static func defaultAPIBaseURL() -> String {
+        let env = ProcessInfo.processInfo.environment
+        return env["ANTHROPIC_BASE_URL"] ?? env["OPENAI_BASE_URL"] ?? "http://127.0.0.1:1234"
+    }
+
+    public static func defaultAPIKey() -> String {
+        let env = ProcessInfo.processInfo.environment
+        return env["ANTHROPIC_AUTH_TOKEN"] ?? env["ANTHROPIC_API_KEY"] ?? env["OPENAI_API_KEY"] ?? "dummy"
+    }
+
+    public static func defaultAPIModel() -> String {
+        let env = ProcessInfo.processInfo.environment
+        return env["ANTHROPIC_MODEL"] ?? env["OPENAI_MODEL"] ?? "axis_model"
+    }
+
     public init(
         transcriptionBackend: TranscriptionBackendKind = .fluidAudio,
         enableDiarization: Bool = true,
         speechLocaleIdentifier: String = "zh-CN",
-        llmBackend: LLMBackendKind = .mlxLocal,
+        llmBackend: LLMBackendKind = .anthropicCompatible,
+        apiBaseURL: String = AppSettings.defaultAPIBaseURL(),
+        apiKey: String = AppSettings.defaultAPIKey(),
+        apiModelName: String = AppSettings.defaultAPIModel(),
+        didMigrateToAPIBackendV1: Bool = true,
         modelScopeBaseURL: String = "https://modelscope.cn",
         fluidAudioRegistryURL: String = "https://hf-mirror.com",
         customSenseVoiceDirectory: String = "",
@@ -76,6 +107,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.enableDiarization = enableDiarization
         self.speechLocaleIdentifier = speechLocaleIdentifier
         self.llmBackend = llmBackend
+        self.apiBaseURL = apiBaseURL
+        self.apiKey = apiKey
+        self.apiModelName = apiModelName
+        self.didMigrateToAPIBackendV1 = didMigrateToAPIBackendV1
         self.modelScopeBaseURL = modelScopeBaseURL
         self.fluidAudioRegistryURL = fluidAudioRegistryURL
         self.customSenseVoiceDirectory = customSenseVoiceDirectory
@@ -96,7 +131,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case transcriptionBackend, enableDiarization, speechLocaleIdentifier
-        case llmBackend, modelScopeBaseURL, fluidAudioRegistryURL, customSenseVoiceDirectory, mlxModelIDOrPath
+        case llmBackend, apiBaseURL, apiKey, apiModelName, didMigrateToAPIBackendV1
+        case modelScopeBaseURL, fluidAudioRegistryURL, customSenseVoiceDirectory, mlxModelIDOrPath
         case defaultExportDirectory, markdownTemplate
         case includeCollapsedTranscriptInMarkdown, includeObsidianWikiLinks
         case autoExportMarkdownAfterMinutes, copyAudioAlongsideMarkdown
@@ -107,7 +143,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
         transcriptionBackend = try c.decodeIfPresent(TranscriptionBackendKind.self, forKey: .transcriptionBackend) ?? .fluidAudio
         enableDiarization = try c.decodeIfPresent(Bool.self, forKey: .enableDiarization) ?? true
         speechLocaleIdentifier = try c.decodeIfPresent(String.self, forKey: .speechLocaleIdentifier) ?? "zh-CN"
-        llmBackend = try c.decodeIfPresent(LLMBackendKind.self, forKey: .llmBackend) ?? .mlxLocal
+        llmBackend = try c.decodeIfPresent(LLMBackendKind.self, forKey: .llmBackend) ?? .anthropicCompatible
+        apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? AppSettings.defaultAPIBaseURL()
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? AppSettings.defaultAPIKey()
+        apiModelName = try c.decodeIfPresent(String.self, forKey: .apiModelName) ?? AppSettings.defaultAPIModel()
+        didMigrateToAPIBackendV1 = try c.decodeIfPresent(Bool.self, forKey: .didMigrateToAPIBackendV1) ?? false
         modelScopeBaseURL = try c.decodeIfPresent(String.self, forKey: .modelScopeBaseURL) ?? "https://modelscope.cn"
         fluidAudioRegistryURL = try c.decodeIfPresent(String.self, forKey: .fluidAudioRegistryURL) ?? "https://hf-mirror.com"
         customSenseVoiceDirectory = try c.decodeIfPresent(String.self, forKey: .customSenseVoiceDirectory) ?? ""
@@ -221,6 +261,14 @@ public enum SettingsStorage {
     public static func load() -> AppSettings {
         if let data = UserDefaults.standard.data(forKey: key),
            var decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
+            if !decoded.didMigrateToAPIBackendV1 {
+                decoded.llmBackend = .anthropicCompatible
+                decoded.apiBaseURL = AppSettings.defaultAPIBaseURL()
+                decoded.apiKey = AppSettings.defaultAPIKey()
+                decoded.apiModelName = AppSettings.defaultAPIModel()
+                decoded.didMigrateToAPIBackendV1 = true
+                save(decoded)
+            }
             if decoded.mlxModelIDOrPath.isEmpty,
                let first = AppSettings.discoverLocalMLXModels().first {
                 decoded.mlxModelIDOrPath = first.snapshotPath

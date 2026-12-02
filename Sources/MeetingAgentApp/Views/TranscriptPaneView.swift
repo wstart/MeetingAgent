@@ -92,6 +92,7 @@ struct TranscriptPaneView: View {
             Divider()
             transcriptListSection
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             syncFromRecord(initial: true)
         }
@@ -376,6 +377,7 @@ struct TranscriptPaneView: View {
                                 }
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -490,6 +492,7 @@ struct TranscriptPaneView: View {
                     .buttonStyle(.plain)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             // 页内实时过滤与高亮搜索框
             HStack(spacing: 6) {
@@ -533,12 +536,14 @@ struct TranscriptPaneView: View {
                 systemImage: "text.alignleft",
                 description: Text("录音结束或导入本地音频后，离线转写结果将显示在这里。")
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if filteredSegments.isEmpty {
             ContentUnavailableView(
                 "无匹配的逐字稿段落",
                 systemImage: "line.3.horizontal.decrease.circle",
                 description: Text("请调整说话人筛选、标星过滤或页内搜索词。")
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -548,6 +553,8 @@ struct TranscriptPaneView: View {
                 }
                 .padding(12)
             }
+            .contentMargins(.top, 0, for: .scrollContent)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var viewModel: AppViewModel
     @EnvironmentObject private var downloads: ModelDownloadStore
+    @State private var showAPIKeyPlaintext: Bool = false
 
     var body: some View {
         Form {
@@ -92,7 +93,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("离线大模型 Agent（ModelScope 下载）") {
+            Section("大模型总结与问答引擎（支持本地/云端 API 与 MLX）") {
                 Picker("LLM 后端", selection: $viewModel.settings.llmBackend) {
                     ForEach(LLMBackendKind.allCases) { kind in
                         Text(kind.displayName).tag(kind)
@@ -102,7 +103,154 @@ struct SettingsView: View {
                     viewModel.saveSettings()
                 }
 
-                if viewModel.settings.llmBackend == .mlxLocal {
+                if viewModel.settings.llmBackend.isAPIBased {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Text("快捷预设：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Button("本地 Claude Code (1234)") {
+                                viewModel.settings.llmBackend = .anthropicCompatible
+                                viewModel.settings.apiBaseURL = "http://127.0.0.1:1234"
+                                viewModel.settings.apiKey = "dummy"
+                                viewModel.settings.apiModelName = "axis_model"
+                                viewModel.saveSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("本地 OpenAI (1234/v1)") {
+                                viewModel.settings.llmBackend = .openAICompatible
+                                viewModel.settings.apiBaseURL = "http://127.0.0.1:1234/v1"
+                                viewModel.settings.apiKey = "dummy"
+                                viewModel.settings.apiModelName = "axis_model"
+                                viewModel.saveSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("Claude 兼容网关") {
+                                viewModel.settings.llmBackend = .anthropicCompatible
+                                if viewModel.settings.apiBaseURL.contains("127.0.0.1") {
+                                    viewModel.settings.apiBaseURL = "https://api.anthropic.com"
+                                }
+                                if viewModel.settings.apiModelName == "axis_model" {
+                                    viewModel.settings.apiModelName = "claude-sonnet-4-6"
+                                }
+                                viewModel.saveSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("OpenAI 兼容云端") {
+                                viewModel.settings.llmBackend = .openAICompatible
+                                if viewModel.settings.apiBaseURL.contains("127.0.0.1") {
+                                    viewModel.settings.apiBaseURL = "https://api.openai.com/v1"
+                                }
+                                if viewModel.settings.apiModelName == "axis_model" {
+                                    viewModel.settings.apiModelName = "gpt-4.1"
+                                }
+                                viewModel.saveSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField(
+                                viewModel.settings.llmBackend == .anthropicCompatible
+                                    ? "Base URL（如 http://127.0.0.1:1234 或 ANTHROPIC_BASE_URL）"
+                                    : "Base URL（如 http://127.0.0.1:1234/v1 或 https://api.deepseek.com）",
+                                text: $viewModel.settings.apiBaseURL
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: viewModel.settings.apiBaseURL) { _, _ in
+                                SettingsStorage.save(viewModel.settings)
+                            }
+
+                            let style: APIProtocolStyle = viewModel.settings.llmBackend == .anthropicCompatible
+                                ? .anthropicCompatible
+                                : .openAICompatible
+                            if let resolved = try? CompatibleAPILLMEngine.resolveEndpointURL(
+                                baseURL: viewModel.settings.apiBaseURL,
+                                style: style
+                            ) {
+                                Text("实际请求端点：\(resolved.absoluteString)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            if showAPIKeyPlaintext {
+                                TextField("API Key / Auth Token（本地随便填，如 dummy）", text: $viewModel.settings.apiKey)
+                                    .textFieldStyle(.roundedBorder)
+                            } else {
+                                SecureField("API Key / Auth Token（本地随便填，如 dummy）", text: $viewModel.settings.apiKey)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Button {
+                                showAPIKeyPlaintext.toggle()
+                            } label: {
+                                Image(systemName: showAPIKeyPlaintext ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.bordered)
+                            .help(showAPIKeyPlaintext ? "隐藏密钥" : "显示明文密钥")
+                        }
+                        .onChange(of: viewModel.settings.apiKey) { _, _ in
+                            SettingsStorage.save(viewModel.settings)
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("模型名称（如 axis_model）", text: $viewModel.settings.apiModelName)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: viewModel.settings.apiModelName) { _, _ in
+                                    SettingsStorage.save(viewModel.settings)
+                                }
+
+                            if !viewModel.discoveredAPIModels.isEmpty {
+                                Menu("选择已发现模型") {
+                                    ForEach(viewModel.discoveredAPIModels, id: \.self) { modelID in
+                                        Button(modelID) {
+                                            viewModel.settings.apiModelName = modelID
+                                            viewModel.saveSettings()
+                                        }
+                                    }
+                                }
+                                .fixedSize()
+                            }
+
+                            Button("拉取模型列表") {
+                                viewModel.fetchAPIModels()
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                viewModel.testAPIConnection()
+                            } label: {
+                                Label(
+                                    viewModel.isTestingAPIConnection ? "测试中..." : "测试 API 连接",
+                                    systemImage: "network"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isTestingAPIConnection)
+                        }
+
+                        if !viewModel.apiConnectionStatus.isEmpty {
+                            Text(viewModel.apiConnectionStatus)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    viewModel.apiConnectionStatus.contains("失败")
+                                        ? .red
+                                        : (viewModel.apiConnectionStatus.contains("成功") ? .green : .secondary)
+                                )
+                                .textSelection(.enabled)
+                        }
+                    }
+                } else if viewModel.settings.llmBackend == .mlxLocal {
                     if !viewModel.discoveredMLXModels.isEmpty {
                         Picker("当前使用的本机离线模型", selection: $viewModel.settings.mlxModelIDOrPath) {
                             Text("手动指定本地目录...").tag("")

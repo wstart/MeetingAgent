@@ -2,15 +2,15 @@
   <img src="Assets/AppIcon.png" width="128" height="128" alt="MeetingAgent Icon" />
 </p>
 
-<h1 align="center">MeetingAgent v0.2.0</h1>
+<h1 align="center">MeetingAgent v0.2.2</h1>
 
 <p align="center">
-  MacBook 纯原生离线会议纪要 Agent（SwiftUI + Core Audio Process Tap + FluidAudio ANE + MLX + ModelScope）
+  MacBook 纯原生会议纪要 Agent（SwiftUI + Core Audio Process Tap + FluidAudio ANE + 本地/云端 OpenAI & Claude Code API + MLX）
 </p>
 
 ---
 
-100% 纯 Swift 原生 macOS 应用，零 Python、零 Electron、零外置服务。完全在本地离线完成 **「流式双轨纯音频录制 & 实时字幕 → 离线转写与说话人分离 → 本地大模型 Agent 纪要/问答/工具提案 → 原地校对与 Markdown（`.md`）文档导出」**。
+100% 纯 Swift 原生 macOS 应用，零 Python、零 Electron。支持本地双轨录音与离线语音转写，大模型总结与问答同时兼容 **本地 API 服务（如 `127.0.0.1:1234` Claude Code / OpenAI 协议）、任意云端 OpenAI / Anthropic 兼容 API、以及内置 MLX 本地权重引擎**，一键导出标准 Markdown（`.md`）文档。
 
 ## 核心特性
 
@@ -24,9 +24,11 @@
 - **Apple SpeechAnalyzer (macOS 26 原生)**：系统内置零下载转写备选。
 - **内嵌回放与原地校对**：支持 `1.0x~2.0x` 倍速播放、点击任意逐字稿时间轴直接跳播、双击原地改字、切换说话人归属、标星过滤、页内关键词高亮搜索及段落合并/删除。
 
-### 3. 本地离线 LLM Agent + ModelScope 零拷贝高速下载
-- **原生 `URLSessionDownloadDelegate` 下载器**：支持直接粘贴 ModelScope URL 高速零拷贝拉取 MLX 权重（支持随时取消下载与断点跳过），并自动扫描本机已有缓存。
-- **可控推理与显存管理**：支持随时中止长任务、一键释放本地大模型统一内存缓存、自动根据会议内容提炼精炼标题。
+### 3. 本地/云端通用 API（OpenAI & Claude Code 双协议）+ 内置 MLX 引擎
+- **直连本地或云端大模型 API (`CompatibleAPILLMEngine`)**：
+  - 原生兼容 **Claude Code / Anthropic Messages API**（例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:1234`、`ANTHROPIC_AUTH_TOKEN=dummy`、`ANTHROPIC_MODEL=axis_model`）与 **OpenAI Chat Completions API**（例如 `http://127.0.0.1:1234/v1` + `axis_model`，或随时切换至 OpenAI / Claude / DeepSeek / 智谱等任意兼容 API）。
+  - 支持在「设置」中一键套用预设、自动从 `/v1/models` 拉取模型列表、一键测试连通性与耗时、以及 SSE 流式生成与普通 JSON 自动降级兼容。
+- **内置 MLX 离线引擎 + ModelScope 零拷贝高速下载**：支持直接粘贴 ModelScope URL 高速拉取 MLX 权重，并支持随时中止长任务与一键释放显存。
 - **跨会议知识库与工具审批**：原生 `SQLite3 + FTS5` 索引列毫秒级跨会检索；支持一键批量批准行动项并通过 `EventKit` 写入系统「提醒事项」与「日历」。
 
 ### 4. 原生 Markdown（`.md`）双模预览与导出联动

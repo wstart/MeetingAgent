@@ -468,3 +468,65 @@ private actor MockLLMEngine: LLMEngine {
     #expect(minutes.suggestedTitle == "纯离线流式录音架构评审")
     #expect(record.hasDefaultPlaceholderTitle == true)
 }
+
+// MARK: - 8. v0.2.2 OpenAI & Anthropic/Claude Code Compatible API Engine Tests (纯离线解析测试，零麦克风)
+
+@Test func compatibleAPIEngineResolvesEndpointsAndParsesBothProtocols() throws {
+    // 1. Anthropic / Claude Code 端点智能拼接
+    let claudeLocal = try CompatibleAPILLMEngine.resolveEndpointURL(
+        baseURL: "http://127.0.0.1:1234",
+        style: .anthropicCompatible
+    )
+    #expect(claudeLocal.absoluteString == "http://127.0.0.1:1234/v1/messages")
+
+    let claudeWithV1 = try CompatibleAPILLMEngine.resolveEndpointURL(
+        baseURL: "http://127.0.0.1:1234/v1/",
+        style: .anthropicCompatible
+    )
+    #expect(claudeWithV1.absoluteString == "http://127.0.0.1:1234/v1/messages")
+
+    // 2. OpenAI 兼容端点智能拼接（支持 /v1、根路径及 /v4 自定义网关）
+    let openAILocalV1 = try CompatibleAPILLMEngine.resolveEndpointURL(
+        baseURL: "http://127.0.0.1:1234/v1",
+        style: .openAICompatible
+    )
+    #expect(openAILocalV1.absoluteString == "http://127.0.0.1:1234/v1/chat/completions")
+
+    let openAILocalRoot = try CompatibleAPILLMEngine.resolveEndpointURL(
+        baseURL: "http://127.0.0.1:1234",
+        style: .openAICompatible
+    )
+    #expect(openAILocalRoot.absoluteString == "http://127.0.0.1:1234/v1/chat/completions")
+
+    let openAICustomV4 = try CompatibleAPILLMEngine.resolveEndpointURL(
+        baseURL: "https://open.bigmodel.cn/api/paas/v4",
+        style: .openAICompatible
+    )
+    #expect(openAICustomV4.absoluteString == "https://open.bigmodel.cn/api/paas/v4/chat/completions")
+
+    // 3. /v1/models 发现地址拼接
+    let modelsFromRoot = try CompatibleAPILLMEngine.resolveModelsURL(baseURL: "http://127.0.0.1:1234")
+    #expect(modelsFromRoot.absoluteString == "http://127.0.0.1:1234/v1/models")
+    let modelsFromV1 = try CompatibleAPILLMEngine.resolveModelsURL(baseURL: "http://127.0.0.1:1234/v1")
+    #expect(modelsFromV1.absoluteString == "http://127.0.0.1:1234/v1/models")
+
+    // 4. 非流式响应体解析（含 thinking 块过滤）
+    let openAIJSON = """
+    {"choices":[{"message":{"role":"assistant","reasoning_content":"先思考","content":"最终总结结论"}}]}
+    """.data(using: .utf8)!
+    let parsedOpenAI = try CompatibleAPILLMEngine.parseNonStreamingBody(data: openAIJSON, style: .openAICompatible)
+    #expect(parsedOpenAI == "最终总结结论")
+
+    let anthropicJSON = """
+    {"content":[{"type":"thinking","thinking":"思考过程"},{"type":"text","text":"Claude Code 兼容总结"}]}
+    """.data(using: .utf8)!
+    let parsedAnthropic = try CompatibleAPILLMEngine.parseNonStreamingBody(data: anthropicJSON, style: .anthropicCompatible)
+    #expect(parsedAnthropic == "Claude Code 兼容总结")
+
+    // 5. SSE 流式增量行解析
+    let openAISSE = #"{"choices":[{"delta":{"content":"流式片段A"}}]}"#
+    #expect(CompatibleAPILLMEngine.parseSSEDataLine(openAISSE, style: .openAICompatible) == "流式片段A")
+
+    let anthropicSSE = #"{"type":"content_block_delta","delta":{"type":"text_delta","text":"流式片段B"}}"#
+    #expect(CompatibleAPILLMEngine.parseSSEDataLine(anthropicSSE, style: .anthropicCompatible) == "流式片段B")
+}
