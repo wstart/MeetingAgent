@@ -92,7 +92,7 @@ struct MeetingAgentApp: App {
                 .environmentObject(viewModel)
                 .environmentObject(viewModel.playback)
                 .environmentObject(viewModel.downloads)
-                .frame(width: 640, height: 560)
+                .frame(minWidth: 720, idealWidth: 740, minHeight: 580, idealHeight: 610)
         }
 
         MenuBarExtra {

@@ -117,22 +117,13 @@ struct MainWorkspaceView: View {
             }
         }
         .sheet(isPresented: $showSettingsSheet) {
-            VStack(spacing: 0) {
-                SettingsView()
-                    .environmentObject(viewModel)
-                    .environmentObject(viewModel.playback)
-                    .environmentObject(viewModel.downloads)
-                Divider()
-                HStack {
-                    Spacer()
-                    Button("完成") {
-                        showSettingsSheet = false
-                    }
-                    .keyboardShortcut(.defaultAction)
-                }
-                .padding(12)
-            }
-            .frame(width: 680, height: 600)
+            SettingsView(onClose: {
+                showSettingsSheet = false
+            })
+            .environmentObject(viewModel)
+            .environmentObject(viewModel.playback)
+            .environmentObject(viewModel.downloads)
+            .frame(width: 740, height: 610)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleFileDrop(providers: providers)
