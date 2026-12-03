@@ -45,23 +45,27 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
     public let baseURL: String
     public let apiKey: String
     public let modelName: String
+    public let enableThinking: Bool
     public let contextWindowChars: Int = 96_000
 
     public init(
         style: APIProtocolStyle,
         baseURL: String,
         apiKey: String,
-        modelName: String
+        modelName: String,
+        enableThinking: Bool = false
     ) {
         self.style = style
         self.baseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         self.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         self.modelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.enableThinking = enableThinking
     }
 
     public var displayName: String {
         let proto = style == .anthropicCompatible ? "ClaudeAPI" : "OpenAI-API"
-        return "\(proto): \(modelName.isEmpty ? "未指定模型" : modelName)"
+        let thinkTag = enableThinking ? " · Think" : ""
+        return "\(proto): \(modelName.isEmpty ? "未指定模型" : modelName)\(thinkTag)"
     }
 
     // MARK: - Smart Endpoint Resolution
@@ -172,7 +176,9 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
         let started = Date()
         let reply = try await generate(
             request: LLMGenerationRequest(
-                systemPrompt: "You are a concise assistant. Answer directly without lengthy reasoning.",
+                systemPrompt: enableThinking
+                    ? "You are a helpful assistant."
+                    : "You are a concise assistant. Answer directly without lengthy reasoning.",
                 userPrompt: "Reply with OK only.",
                 maxTokens: 256,
                 temperature: 0.0
@@ -184,7 +190,8 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .prefix(40)
-        return "连接成功（\(ms) ms）· 模型返回：\(preview.isEmpty ? "OK" : String(preview))"
+        let thinkDesc = enableThinking ? "Think开启" : "Think关闭"
+        return "连接成功（\(ms) ms · \(thinkDesc)）· 模型返回：\(preview.isEmpty ? "OK" : String(preview))"
     }
 
     // MARK: - LLMEngine Conformance
@@ -199,6 +206,32 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
         }
 
         let endpoint = try Self.resolveEndpointURL(baseURL: baseURL, style: style)
+        do {
+            return try await executeGeneration(
+                endpoint: endpoint,
+                request: request,
+                includeThinkingControl: true,
+                onToken: onToken
+            )
+        } catch let CompatibleAPIEngineError.httpError(status, detail)
+            where (status == 400 || status == 422) && Self.shouldFallbackWithoutThinkingControl(detail: detail) {
+            // 若目标云端模型不支持思考控制扩展字段（如部分非推理模型报错未知字段），自动剥离扩展字段无缝重试一次
+            try Task.checkCancellation()
+            return try await executeGeneration(
+                endpoint: endpoint,
+                request: request,
+                includeThinkingControl: false,
+                onToken: onToken
+            )
+        }
+    }
+
+    private func executeGeneration(
+        endpoint: URL,
+        request: LLMGenerationRequest,
+        includeThinkingControl: Bool,
+        onToken: (@Sendable (String) -> Void)?
+    ) async throws -> String {
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
         urlRequest.timeoutInterval = 300
@@ -207,13 +240,32 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
         Self.applyAuthHeaders(to: &urlRequest, apiKey: apiKey, style: style)
 
         let useStream = (onToken != nil)
-        urlRequest.httpBody = try buildRequestBody(request: request, stream: useStream)
+        urlRequest.httpBody = try buildRequestBody(
+            request: request,
+            stream: useStream,
+            includeThinkingControl: includeThinkingControl
+        )
 
         if useStream {
             return try await performStreamingRequest(urlRequest, onToken: onToken)
         } else {
             return try await performSingleRequest(urlRequest)
         }
+    }
+
+    private static func shouldFallbackWithoutThinkingControl(detail: String) -> Bool {
+        let lower = detail.lowercased()
+        let keywords = [
+            "thinking",
+            "enable_thinking",
+            "chat_template_kwargs",
+            "reasoning_effort",
+            "unrecognized",
+            "unknown",
+            "extra_forbidden",
+            "additional properties"
+        ]
+        return keywords.contains { lower.contains($0) }
     }
 
     public func unload() async {}
@@ -237,41 +289,119 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
         }
     }
 
-    private func buildRequestBody(request: LLMGenerationRequest, stream: Bool) throws -> Data {
-        // 推理型大模型（如本地 Qwen3.8-27B / DeepSeek-R1 / Claude）会先消耗思考 token，长文本任务自动扩容预算防止截断
-        let effectiveMaxTokens = request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens
+    private func buildRequestBody(
+        request: LLMGenerationRequest,
+        stream: Bool,
+        includeThinkingControl: Bool
+    ) throws -> Data {
+        let payload = Self.buildRequestPayload(
+            style: style,
+            baseURL: baseURL,
+            modelName: modelName,
+            request: request,
+            stream: stream,
+            enableThinking: enableThinking,
+            includeThinkingControl: includeThinkingControl
+        )
+        return try JSONSerialization.data(withJSONObject: payload)
+    }
+
+    /// 构造协议感知的请求 JSON 字典（支持开启/关闭深度思考 Think，兼容本地 127.0.0.1:1234、Anthropic、OpenAI、vLLM、SGLang、智谱等）
+    public static func buildRequestPayload(
+        style: APIProtocolStyle,
+        baseURL: String,
+        modelName: String,
+        request: LLMGenerationRequest,
+        stream: Bool,
+        enableThinking: Bool,
+        includeThinkingControl: Bool = true
+    ) -> [String: Any] {
+        let host = URL(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() ?? ""
+        let trimmedSystem = request.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch style {
         case .openAICompatible:
             var messages: [[String: String]] = []
-            if !request.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !trimmedSystem.isEmpty {
                 messages.append(["role": "system", "content": request.systemPrompt])
             }
             messages.append(["role": "user", "content": request.userPrompt])
 
-            let payload: [String: Any] = [
+            let effectiveMaxTokens: Int
+            if enableThinking && includeThinkingControl {
+                effectiveMaxTokens = max(request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens, 1536)
+            } else {
+                effectiveMaxTokens = request.maxTokens
+            }
+
+            var payload: [String: Any] = [
                 "model": modelName,
                 "messages": messages,
                 "max_tokens": effectiveMaxTokens,
                 "temperature": request.temperature,
                 "stream": stream
             ]
-            return try JSONSerialization.data(withJSONObject: payload)
+
+            if includeThinkingControl {
+                if host == "api.openai.com" {
+                    if enableThinking {
+                        payload["reasoning_effort"] = "medium"
+                    }
+                } else if host.contains("bigmodel.cn") {
+                    payload["thinking"] = ["type": enableThinking ? "enabled" : "disabled"]
+                } else {
+                    // 兼容本地 127.0.0.1:1234 (splash / llama.cpp / LM Studio / vLLM / SGLang / Ollama) 及 Qwen / DeepSeek 兼容网关
+                    payload["enable_thinking"] = enableThinking
+                    payload["chat_template_kwargs"] = ["enable_thinking": enableThinking]
+                }
+            }
+            return payload
 
         case .anthropicCompatible:
+            let budgetTokens = max(1024, min(4096, request.maxTokens))
+            let effectiveMaxTokens: Int
+            if enableThinking && includeThinkingControl {
+                let baseExpanded = request.maxTokens >= 500 ? max(request.maxTokens * 2, 4096) : request.maxTokens
+                effectiveMaxTokens = max(baseExpanded, budgetTokens + 512)
+            } else {
+                effectiveMaxTokens = request.maxTokens
+            }
+
+            let isOfficialAnthropic = (host == "api.anthropic.com")
+            let effectiveTemp: Float = (isOfficialAnthropic && enableThinking && includeThinkingControl)
+                ? 1.0
+                : request.temperature
+
             var payload: [String: Any] = [
                 "model": modelName,
                 "max_tokens": effectiveMaxTokens,
-                "temperature": request.temperature,
+                "temperature": effectiveTemp,
                 "messages": [
                     ["role": "user", "content": request.userPrompt]
                 ],
                 "stream": stream
             ]
-            if !request.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !trimmedSystem.isEmpty {
                 payload["system"] = request.systemPrompt
             }
-            return try JSONSerialization.data(withJSONObject: payload)
+
+            if includeThinkingControl {
+                if enableThinking {
+                    payload["thinking"] = [
+                        "type": "enabled",
+                        "budget_tokens": budgetTokens
+                    ]
+                } else {
+                    payload["thinking"] = [
+                        "type": "disabled"
+                    ]
+                }
+                if !isOfficialAnthropic {
+                    // 本地 127.0.0.1:1234 / vLLM / SGLang 的 /v1/messages 端点通过 chat_template_kwargs 控制 Qwen3 等模型思考开关
+                    payload["chat_template_kwargs"] = ["enable_thinking": enableThinking]
+                }
+            }
+            return payload
         }
     }
 
@@ -329,6 +459,9 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
         }
 
         var accumulated = ""
+        var thinkingAccumulated = ""
+        var didOpenThinkPreview = false
+        var didCloseThinkPreview = false
         var rawLinesFallback: [String] = []
 
         for try await line in bytes.lines {
@@ -341,13 +474,30 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
                 if payload == "[DONE]" {
                     break
                 }
-                if let delta = Self.parseSSEDataLine(payload, style: style), !delta.isEmpty {
+                let piece = Self.parseSSEStreamPiece(payload, style: style)
+                if let thinkDelta = piece.thinkingDelta, !thinkDelta.isEmpty, accumulated.isEmpty {
+                    if !didOpenThinkPreview {
+                        didOpenThinkPreview = true
+                        onToken?("<think>\n")
+                    }
+                    thinkingAccumulated += thinkDelta
+                    onToken?(thinkDelta)
+                }
+                if let delta = piece.textDelta, !delta.isEmpty {
+                    if didOpenThinkPreview && !didCloseThinkPreview {
+                        didCloseThinkPreview = true
+                        onToken?("\n</think>\n\n")
+                    }
                     accumulated += delta
                     onToken?(delta)
                 }
             } else if trimmed.hasPrefix("{") {
                 rawLinesFallback.append(trimmed)
             }
+        }
+
+        if didOpenThinkPreview && !didCloseThinkPreview {
+            onToken?("\n</think>\n")
         }
 
         if accumulated.isEmpty, !rawLinesFallback.isEmpty {
@@ -360,7 +510,7 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             }
         }
 
-        return accumulated
+        return accumulated.isEmpty ? thinkingAccumulated : accumulated
     }
 
     // MARK: - Static JSON / SSE Parsers (便于纯离线单元测试覆盖)
@@ -411,11 +561,19 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
     }
 
     public static func parseSSEDataLine(_ jsonLine: String, style: APIProtocolStyle) -> String? {
-        guard let data = jsonLine.data(using: .utf8) else { return nil }
+        parseSSEStreamPiece(jsonLine, style: style).textDelta
+    }
+
+    public static func parseSSEStreamPiece(
+        _ jsonLine: String,
+        style: APIProtocolStyle
+    ) -> (textDelta: String?, thinkingDelta: String?) {
+        guard let data = jsonLine.data(using: .utf8) else { return (nil, nil) }
         switch style {
         case .openAICompatible:
             struct Delta: Decodable {
                 let content: String?
+                let reasoning_content: String?
             }
             struct Choice: Decodable {
                 let delta: Delta?
@@ -423,32 +581,43 @@ public struct CompatibleAPILLMEngine: LLMEngine, Sendable {
             struct Chunk: Decodable {
                 let choices: [Choice]?
             }
-            guard let chunk = try? JSONDecoder().decode(Chunk.self, from: data) else { return nil }
-            return chunk.choices?.first?.delta?.content
+            guard let chunk = try? JSONDecoder().decode(Chunk.self, from: data) else { return (nil, nil) }
+            let delta = chunk.choices?.first?.delta
+            return (delta?.content, delta?.reasoning_content)
 
         case .anthropicCompatible:
             struct Delta: Decodable {
                 let type: String?
                 let text: String?
+                let thinking: String?
             }
             struct ContentBlock: Decodable {
                 let type: String?
                 let text: String?
+                let thinking: String?
             }
             struct Event: Decodable {
                 let type: String?
                 let delta: Delta?
                 let content_block: ContentBlock?
             }
-            guard let event = try? JSONDecoder().decode(Event.self, from: data) else { return nil }
+            guard let event = try? JSONDecoder().decode(Event.self, from: data) else { return (nil, nil) }
             if event.type == "content_block_delta" {
-                if event.delta?.type == nil || event.delta?.type == "text_delta" {
-                    return event.delta?.text
+                if event.delta?.type == "thinking_delta" {
+                    return (nil, event.delta?.thinking)
                 }
-            } else if event.type == "content_block_start", event.content_block?.type == "text" {
-                return event.content_block?.text
+                if event.delta?.type == nil || event.delta?.type == "text_delta" {
+                    return (event.delta?.text, nil)
+                }
+            } else if event.type == "content_block_start" {
+                if event.content_block?.type == "thinking" {
+                    return (nil, event.content_block?.thinking)
+                }
+                if event.content_block?.type == "text" {
+                    return (event.content_block?.text, nil)
+                }
             }
-            return nil
+            return (nil, nil)
         }
     }
 }

@@ -288,7 +288,8 @@ final class AppViewModel: ObservableObject {
             style: style,
             baseURL: settings.apiBaseURL,
             apiKey: settings.apiKey,
-            modelName: settings.apiModelName
+            modelName: settings.apiModelName,
+            enableThinking: settings.apiEnableThinking
         )
 
         Task {
@@ -1475,14 +1476,16 @@ final class AppViewModel: ObservableObject {
                 style: .anthropicCompatible,
                 baseURL: settings.apiBaseURL,
                 apiKey: settings.apiKey,
-                modelName: settings.apiModelName
+                modelName: settings.apiModelName,
+                enableThinking: settings.apiEnableThinking
             )
         case .openAICompatible:
             return CompatibleAPILLMEngine(
                 style: .openAICompatible,
                 baseURL: settings.apiBaseURL,
                 apiKey: settings.apiKey,
-                modelName: settings.apiModelName
+                modelName: settings.apiModelName,
+                enableThinking: settings.apiEnableThinking
             )
         case .appleFoundation:
             return appleLLMEngine

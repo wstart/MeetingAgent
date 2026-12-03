@@ -529,4 +529,73 @@ private actor MockLLMEngine: LLMEngine {
 
     let anthropicSSE = #"{"type":"content_block_delta","delta":{"type":"text_delta","text":"流式片段B"}}"#
     #expect(CompatibleAPILLMEngine.parseSSEDataLine(anthropicSSE, style: .anthropicCompatible) == "流式片段B")
+
+    // 6. Think 开关请求载荷校验（覆盖本地 127.0.0.1:1234 双协议、官方 Anthropic 及智谱网关）
+    let sampleReq = LLMGenerationRequest(systemPrompt: "sys", userPrompt: "hi", maxTokens: 256, temperature: 0.2)
+
+    let claudeLocalThinkOff = CompatibleAPILLMEngine.buildRequestPayload(
+        style: .anthropicCompatible,
+        baseURL: "http://127.0.0.1:1234",
+        modelName: "axis_model",
+        request: sampleReq,
+        stream: false,
+        enableThinking: false
+    )
+    #expect((claudeLocalThinkOff["thinking"] as? [String: Any])?["type"] as? String == "disabled")
+    #expect((claudeLocalThinkOff["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"] == false)
+
+    let claudeLocalThinkOn = CompatibleAPILLMEngine.buildRequestPayload(
+        style: .anthropicCompatible,
+        baseURL: "http://127.0.0.1:1234",
+        modelName: "axis_model",
+        request: sampleReq,
+        stream: false,
+        enableThinking: true
+    )
+    let thinkingDict = claudeLocalThinkOn["thinking"] as? [String: Any]
+    let budget = thinkingDict?["budget_tokens"] as? Int ?? 0
+    let maxTok = claudeLocalThinkOn["max_tokens"] as? Int ?? 0
+    #expect(thinkingDict?["type"] as? String == "enabled")
+    #expect(budget >= 1024)
+    #expect(maxTok > budget)
+    #expect((claudeLocalThinkOn["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"] == true)
+
+    let officialAnthropicThinkOn = CompatibleAPILLMEngine.buildRequestPayload(
+        style: .anthropicCompatible,
+        baseURL: "https://api.anthropic.com",
+        modelName: "claude-sonnet-4-6",
+        request: sampleReq,
+        stream: true,
+        enableThinking: true
+    )
+    #expect(officialAnthropicThinkOn["chat_template_kwargs"] == nil)
+    #expect(officialAnthropicThinkOn["temperature"] as? Float == 1.0)
+
+    let openAILocalThinkOff = CompatibleAPILLMEngine.buildRequestPayload(
+        style: .openAICompatible,
+        baseURL: "http://127.0.0.1:1234/v1",
+        modelName: "axis_model",
+        request: sampleReq,
+        stream: false,
+        enableThinking: false
+    )
+    #expect(openAILocalThinkOff["enable_thinking"] as? Bool == false)
+    #expect((openAILocalThinkOff["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"] == false)
+
+    let openAILocalThinkOn = CompatibleAPILLMEngine.buildRequestPayload(
+        style: .openAICompatible,
+        baseURL: "http://127.0.0.1:1234/v1",
+        modelName: "axis_model",
+        request: sampleReq,
+        stream: false,
+        enableThinking: true
+    )
+    #expect(openAILocalThinkOn["enable_thinking"] as? Bool == true)
+    #expect((openAILocalThinkOn["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"] == true)
+
+    // 7. SSE 思考增量与正文增量分离解析
+    let openAIThinkSSE = #"{"choices":[{"delta":{"reasoning_content":"思考片段"}}]}"#
+    #expect(CompatibleAPILLMEngine.parseSSEStreamPiece(openAIThinkSSE, style: .openAICompatible).thinkingDelta == "思考片段")
+    let anthropicThinkSSE = #"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"思考B"}}"#
+    #expect(CompatibleAPILLMEngine.parseSSEStreamPiece(anthropicThinkSSE, style: .anthropicCompatible).thinkingDelta == "思考B")
 }

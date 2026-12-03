@@ -56,6 +56,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var apiBaseURL: String
     public var apiKey: String
     public var apiModelName: String
+    public var apiEnableThinking: Bool
     public var didMigrateToAPIBackendV1: Bool
     public var modelScopeBaseURL: String
     public var fluidAudioRegistryURL: String
@@ -91,6 +92,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         apiBaseURL: String = AppSettings.defaultAPIBaseURL(),
         apiKey: String = AppSettings.defaultAPIKey(),
         apiModelName: String = AppSettings.defaultAPIModel(),
+        apiEnableThinking: Bool = false,
         didMigrateToAPIBackendV1: Bool = true,
         modelScopeBaseURL: String = "https://modelscope.cn",
         fluidAudioRegistryURL: String = "https://hf-mirror.com",
@@ -110,6 +112,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.apiBaseURL = apiBaseURL
         self.apiKey = apiKey
         self.apiModelName = apiModelName
+        self.apiEnableThinking = apiEnableThinking
         self.didMigrateToAPIBackendV1 = didMigrateToAPIBackendV1
         self.modelScopeBaseURL = modelScopeBaseURL
         self.fluidAudioRegistryURL = fluidAudioRegistryURL
@@ -131,7 +134,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case transcriptionBackend, enableDiarization, speechLocaleIdentifier
-        case llmBackend, apiBaseURL, apiKey, apiModelName, didMigrateToAPIBackendV1
+        case llmBackend, apiBaseURL, apiKey, apiModelName, apiEnableThinking, didMigrateToAPIBackendV1
         case modelScopeBaseURL, fluidAudioRegistryURL, customSenseVoiceDirectory, mlxModelIDOrPath
         case defaultExportDirectory, markdownTemplate
         case includeCollapsedTranscriptInMarkdown, includeObsidianWikiLinks
@@ -147,6 +150,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? AppSettings.defaultAPIBaseURL()
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? AppSettings.defaultAPIKey()
         apiModelName = try c.decodeIfPresent(String.self, forKey: .apiModelName) ?? AppSettings.defaultAPIModel()
+        apiEnableThinking = try c.decodeIfPresent(Bool.self, forKey: .apiEnableThinking) ?? false
         didMigrateToAPIBackendV1 = try c.decodeIfPresent(Bool.self, forKey: .didMigrateToAPIBackendV1) ?? false
         modelScopeBaseURL = try c.decodeIfPresent(String.self, forKey: .modelScopeBaseURL) ?? "https://modelscope.cn"
         fluidAudioRegistryURL = try c.decodeIfPresent(String.self, forKey: .fluidAudioRegistryURL) ?? "https://hf-mirror.com"

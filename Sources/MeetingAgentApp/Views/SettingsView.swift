@@ -204,13 +204,14 @@ struct SettingsView: View {
     }
 
     private var activeLLMShortSummary: String {
+        let thinkBadge = viewModel.settings.apiEnableThinking ? "Think开" : "Think关"
         switch viewModel.settings.llmBackend {
         case .anthropicCompatible:
             let model = viewModel.settings.apiModelName.isEmpty ? "未设模型" : viewModel.settings.apiModelName
-            return "ClaudeAPI · \(model)"
+            return "ClaudeAPI · \(model) · \(thinkBadge)"
         case .openAICompatible:
             let model = viewModel.settings.apiModelName.isEmpty ? "未设模型" : viewModel.settings.apiModelName
-            return "OpenAI · \(model)"
+            return "OpenAI · \(model) · \(thinkBadge)"
         case .mlxLocal:
             return "MLX 本地权重"
         case .appleFoundation:
@@ -499,6 +500,42 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.bordered)
                             .help("请求 /v1/models 自动获取当前服务支持的模型 ID")
+                        }
+                    }
+
+                    GridRow {
+                        fieldLabel("深度思考", hint: "Think 推理链")
+                        HStack(spacing: 10) {
+                            Toggle(isOn: $viewModel.settings.apiEnableThinking) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("开启模型深度思考（Think / Reasoning）")
+                                            .font(.callout.weight(.medium))
+                                        Text(viewModel.settings.apiEnableThinking ? "已开启" : "已关闭（极速直出）")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                (viewModel.settings.apiEnableThinking ? Color.purple : Color.secondary).opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(viewModel.settings.apiEnableThinking ? .purple : .secondary)
+                                    }
+                                    Text(
+                                        viewModel.settings.apiEnableThinking
+                                            ? "自动下发 thinking: enabled / enable_thinking: true，适合复杂议题推演；最终纪要自动剥离思考过程。"
+                                            : "自动下发 thinking: disabled / enable_thinking: false，跳过思考链直接输出总结，响应速度显著更快。"
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .onChange(of: viewModel.settings.apiEnableThinking) { _, _ in
+                                viewModel.apiConnectionStatus = ""
+                                viewModel.saveSettings()
+                            }
                         }
                     }
                 }
